@@ -119,6 +119,29 @@ public static double DiffRgbBytes(byte[] a, byte[] b, int pixelThreshold) {
   }
   return (double)changed / (double)pixels;
 }
+
+public static double InteriorEdgeDensity(byte[] rgb, int width, int height, int lumaThreshold) {
+  if (rgb == null || width < 8 || height < 8 || rgb.Length < width * height * 3) return 1.0;
+  int x0 = (int)(width * 0.18);
+  int x1 = (int)(width * 0.90);
+  int y0 = (int)(height * 0.12);
+  int y1 = (int)(height * 0.85);
+  int edges = 0;
+  int total = 0;
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      int i0 = (y * width + x) * 3;
+      int iR = (y * width + x + 1) * 3;
+      int iD = ((y + 1) * width + x) * 3;
+      int l0 = (rgb[i0] + rgb[i0 + 1] + rgb[i0 + 2]) / 3;
+      int lR = (rgb[iR] + rgb[iR + 1] + rgb[iR + 2]) / 3;
+      int lD = (rgb[iD] + rgb[iD + 1] + rgb[iD + 2]) / 3;
+      if (System.Math.Abs(l0 - lR) > lumaThreshold || System.Math.Abs(l0 - lD) > lumaThreshold) edges++;
+      total++;
+    }
+  }
+  return total > 0 ? (double)edges / (double)total : 1.0;
+}
 '@
 
 $api = [Slipwing.WinWorkerApi]
@@ -542,6 +565,7 @@ function Handle-CaptureWindow($req) {
       }
       $prevThumb = Get-ThumbRgbBytes $src
       $stableCount = 0
+      $sawContentChange = $false
       while ($sw.ElapsedMilliseconds -lt $settleTimeoutMs) {
         $remaining = $settleTimeoutMs - [int]$sw.ElapsedMilliseconds
         if ($remaining -le 0) { break }
@@ -552,14 +576,20 @@ function Handle-CaptureWindow($req) {
         $framesChecked++
         $curThumb = Get-ThumbRgbBytes $nextBmp
         $diffRatio = $api::DiffRgbBytes($prevThumb, $curThumb, 36)
+        $edgeDensity = $api::InteriorEdgeDensity($curThumb, 64, 48, 20)
         $src.Dispose()
         $src = $nextBmp
         $prevThumb = $curThumb
         if ($diffRatio -gt $settleThreshold) {
           $stableCount = 0
+          if ($edgeDensity -ge 0.008) { $sawContentChange = $true }
+        } elseif ($edgeDensity -lt 0.008) {
+          # Flat/monochrome skeleton or blank loading frame; keep waiting for real content up to timeout.
+          $stableCount = 0
         } elseif ($sw.ElapsedMilliseconds -ge $settleMinWaitMs) {
           $stableCount++
-          if ($stableCount -ge 2) {
+          $neededStable = if ($sawContentChange) { 1 } else { 2 }
+          if ($stableCount -ge $neededStable) {
             $settled = $true
             break
           }
