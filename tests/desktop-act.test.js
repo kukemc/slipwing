@@ -85,6 +85,9 @@ test('runActPipeline saves and immediately restores foreground window when typin
     if (args[0] === 'list-windows') {
       return [{ id: 'w-88', pid: 5500, app_name: 'QQ.exe', title: 'QQ', visible: true, minimized: false, bounds: { width: 900, height: 650 } }];
     }
+    if (args[0] === 'screenshot') {
+      return { data: makePng(10, 10, [0, 0, 0]).toString('base64'), width: 10, height: 10, scale_factor: 1 };
+    }
     return { ok: true };
   };
   const worker = {
@@ -100,7 +103,7 @@ test('runActPipeline saves and immediately restores foreground window when typin
 
   assert.equal(res.strategy.kind, 'electron');
   assert.equal(res.steps[0].via, 'brief_focus');
-  assert.ok(trace.includes('mouse-click --post --window-id w-88 --frame 400,580'));
+  assert.ok(trace.some(line => line.startsWith('mouse-click --post --frame ') && line.endsWith(' --xy 400,580')));
   assert.ok(trace.includes('getForeground'));
   assert.ok(trace.includes('--headed type --window-id w-88 hello from grok'));
   assert.ok(trace.includes('setForeground:99999'));
