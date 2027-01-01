@@ -106,6 +106,19 @@ public static ClickResult PostClick(long hwndValue, int x, int y, string button,
   result.ScreenY = sy;
   return result;
 }
+
+public static double DiffRgbBytes(byte[] a, byte[] b, int pixelThreshold) {
+  if (a == null || b == null || a.Length != b.Length || a.Length < 3) return 1.0;
+  int pixels = a.Length / 3;
+  int changed = 0;
+  for (int i = 0; i <= a.Length - 3; i += 3) {
+    int d = System.Math.Abs((int)a[i] - (int)b[i])
+          + System.Math.Abs((int)a[i + 1] - (int)b[i + 1])
+          + System.Math.Abs((int)a[i + 2] - (int)b[i + 2]);
+    if (d > pixelThreshold) changed++;
+  }
+  return (double)changed / (double)pixels;
+}
 '@
 
 $api = [Slipwing.WinWorkerApi]
@@ -409,6 +422,71 @@ function Encode-BitmapBytes($bmp, [string]$format, [long]$q, $jpegCodec) {
 
 $script:JpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
 
+function Capture-WindowRawBitmap([IntPtr]$hwnd, [int]$winW, [int]$winH) {
+  $bmp = New-Object System.Drawing.Bitmap($winW, $winH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  $captured = $false
+  try {
+    $gSrc = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+      $hdc = $gSrc.GetHdc()
+      try {
+        # PW_RENDERFULLCONTENT = 2; retry with 0 if unsupported.
+        $captured = $api::PrintWindow($hwnd, $hdc, [uint32]2)
+        if (-not $captured) {
+          $captured = $api::PrintWindow($hwnd, $hdc, [uint32]0)
+        }
+      } finally {
+        $gSrc.ReleaseHdc($hdc)
+      }
+    } finally {
+      $gSrc.Dispose()
+    }
+    if (-not $captured) {
+      $bmp.Dispose()
+      return $null
+    }
+    return $bmp
+  } catch {
+    $bmp.Dispose()
+    throw
+  }
+}
+
+function Get-ThumbRgbBytes($srcBmp) {
+  $tw = 64
+  $th = 48
+  $thumb = New-Object System.Drawing.Bitmap($tw, $th, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+  try {
+    $g = [System.Drawing.Graphics]::FromImage($thumb)
+    try {
+      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Low
+      $g.DrawImage($srcBmp, 0, 0, $tw, $th)
+    } finally {
+      $g.Dispose()
+    }
+    $rect = New-Object System.Drawing.Rectangle(0, 0, $tw, $th)
+    $bd = $thumb.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    try {
+      $rowBytes = $tw * 3
+      $bytes = New-Object byte[] ($rowBytes * $th)
+      $stride = $bd.Stride
+      if ($stride -eq $rowBytes) {
+        [System.Runtime.InteropServices.Marshal]::Copy($bd.Scan0, $bytes, 0, $bytes.Length)
+      } else {
+        for ($y = 0; $y -lt $th; $y++) {
+          $ptr = [IntPtr]::Add($bd.Scan0, $y * $stride)
+          [System.Runtime.InteropServices.Marshal]::Copy($ptr, $bytes, $y * $rowBytes, $rowBytes)
+        }
+      }
+      return ,$bytes
+    } finally {
+      $thumb.UnlockBits($bd)
+    }
+  } finally {
+    $thumb.Dispose()
+  }
+}
+
 function Handle-CaptureWindow($req) {
   $hwnd = Parse-Hwnd $req.hwnd
   if (-not $api::IsWindow($hwnd)) {
@@ -432,27 +510,63 @@ function Handle-CaptureWindow($req) {
   $targetKb = if ($null -ne $req.targetKb) { [int]$req.targetKb } elseif ($null -ne $req.target_kb) { [int]$req.target_kb } else { 45 }
   $format = if ($req.format) { ([string]$req.format).ToLowerInvariant() } else { 'jpeg' }
 
-  $src = New-Object System.Drawing.Bitmap($winW, $winH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-  try {
-    $gSrc = [System.Drawing.Graphics]::FromImage($src)
-    $captured = $false
-    try {
-      $hdc = $gSrc.GetHdc()
-      try {
-        # PW_RENDERFULLCONTENT = 2; retry with 0 if unsupported.
-        $captured = $api::PrintWindow($hwnd, $hdc, [uint32]2)
-        if (-not $captured) {
-          $captured = $api::PrintWindow($hwnd, $hdc, [uint32]0)
-        }
-      } finally {
-        $gSrc.ReleaseHdc($hdc)
-      }
-    } finally {
-      $gSrc.Dispose()
-    }
+  $waitSettled = if ($null -ne $req.waitSettled) { [bool]$req.waitSettled } elseif ($null -ne $req.wait_settled) { [bool]$req.wait_settled } else { $false }
+  $settleTimeoutMs = if ($null -ne $req.settleTimeoutMs) { [int]$req.settleTimeoutMs } elseif ($null -ne $req.settle_timeout_ms) { [int]$req.settle_timeout_ms } else { 2000 }
+  if ($settleTimeoutMs -lt 200) { $settleTimeoutMs = 200 }
+  if ($settleTimeoutMs -gt 10000) { $settleTimeoutMs = 10000 }
+  $settlePollMs = if ($null -ne $req.settlePollMs) { [int]$req.settlePollMs } elseif ($null -ne $req.settle_poll_ms) { [int]$req.settle_poll_ms } else { 150 }
+  if ($settlePollMs -lt 50) { $settlePollMs = 50 }
+  if ($settlePollMs -gt 1000) { $settlePollMs = 1000 }
+  $settleThreshold = if ($null -ne $req.settleThreshold) { [double]$req.settleThreshold } elseif ($null -ne $req.settle_threshold) { [double]$req.settle_threshold } else { 0.02 }
+  if ($settleThreshold -lt 0.0) { $settleThreshold = 0.0 }
+  if ($settleThreshold -gt 1.0) { $settleThreshold = 1.0 }
+  $settleMinWaitMs = if ($null -ne $req.settleMinWaitMs) { [int]$req.settleMinWaitMs } elseif ($null -ne $req.settle_min_wait_ms) { [int]$req.settle_min_wait_ms } else { 350 }
+  if ($settleMinWaitMs -lt 0) { $settleMinWaitMs = 0 }
+  if ($settleMinWaitMs -gt $settleTimeoutMs) { $settleMinWaitMs = $settleTimeoutMs }
 
-    if (-not $captured) {
-      return @{ ok = $false; fallback = $true; error = 'print_window_failed' }
+  $src = $null
+  $settled = $false
+  $settleMs = 0
+  $framesChecked = 1
+  try {
+    if (-not $waitSettled) {
+      $src = Capture-WindowRawBitmap $hwnd $winW $winH
+      if ($null -eq $src) {
+        return @{ ok = $false; fallback = $true; error = 'print_window_failed' }
+      }
+    } else {
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $src = Capture-WindowRawBitmap $hwnd $winW $winH
+      if ($null -eq $src) {
+        return @{ ok = $false; fallback = $true; error = 'print_window_failed' }
+      }
+      $prevThumb = Get-ThumbRgbBytes $src
+      $stableCount = 0
+      while ($sw.ElapsedMilliseconds -lt $settleTimeoutMs) {
+        $remaining = $settleTimeoutMs - [int]$sw.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        $sleepMs = [Math]::Min($settlePollMs, $remaining)
+        [System.Threading.Thread]::Sleep($sleepMs)
+        $nextBmp = Capture-WindowRawBitmap $hwnd $winW $winH
+        if ($null -eq $nextBmp) { continue }
+        $framesChecked++
+        $curThumb = Get-ThumbRgbBytes $nextBmp
+        $diffRatio = $api::DiffRgbBytes($prevThumb, $curThumb, 36)
+        $src.Dispose()
+        $src = $nextBmp
+        $prevThumb = $curThumb
+        if ($diffRatio -gt $settleThreshold) {
+          $stableCount = 0
+        } elseif ($sw.ElapsedMilliseconds -ge $settleMinWaitMs) {
+          $stableCount++
+          if ($stableCount -ge 2) {
+            $settled = $true
+            break
+          }
+        }
+      }
+      $sw.Stop()
+      $settleMs = [int]$sw.ElapsedMilliseconds
     }
 
     # Quick 4x4 interior pixel sanity check for GPU-protected / blank PrintWindow frames.
@@ -494,7 +608,7 @@ function Handle-CaptureWindow($req) {
           }
         }
       }
-      return @{
+      $res = @{
         ok = $true
         base64 = [Convert]::ToBase64String($outBytes)
         mimeType = $mime
@@ -507,11 +621,17 @@ function Handle-CaptureWindow($req) {
         grid = [bool]$grid
         gridStep = [int]$gridStep
       }
+      if ($waitSettled) {
+        $res.settled = [bool]$settled
+        $res.settle_ms = [int]$settleMs
+        $res.frames_checked = [int]$framesChecked
+      }
+      return $res
     } finally {
       if ($cur -and $cur.bmp) { $cur.bmp.Dispose() }
     }
   } finally {
-    $src.Dispose()
+    if ($null -ne $src) { $src.Dispose() }
   }
 }
 

@@ -283,3 +283,70 @@ test('runActPipeline uses worker.captureWindow for inspect step and finalInspect
   assert.equal(res.image.via, 'win32_printwindow');
   assert.equal(res.image.bytes, 12);
 });
+
+test('desktop_inspect and desktop_act forward waitSettled and expose settled/settle_ms/frames_checked in image_meta', async () => {
+  const { createDispatcher } = require('../lib/mcp-server');
+  const capCalls = [];
+  const ad = async args => {
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-88', pid: 9002, app_name: 'QQMusic.exe', title: 'Daily 30', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1000, height: 700 } }];
+    }
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    postClick: async () => ({ ok: true, target_hwnd: '88', client_x: 710, client_y: 210 }),
+    captureWindow: async opts => {
+      capCalls.push(opts);
+      return {
+        ok: true,
+        base64: Buffer.from('settled-jpeg').toString('base64'),
+        mimeType: 'image/jpeg',
+        bytes: 12,
+        width: 800,
+        height: 560,
+        windowWidth: 1000,
+        windowHeight: 700,
+        quality: 48,
+        grid: true,
+        gridStep: 100,
+        ...(opts.waitSettled ? { settled: true, settle_ms: 520, frames_checked: 4 } : {}),
+      };
+    },
+    close: async () => {},
+  };
+
+  const dispatcher = createDispatcher({ ad, worker, strategyCache: new Map() });
+  try {
+    const rDefault = await dispatcher.handle({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'desktop_inspect', arguments: { app: 'QQMusic' } },
+    });
+    assert.equal(rDefault.result.isError, false);
+    assert.equal(capCalls[0].waitSettled, false);
+    assert.equal(rDefault.result.structuredContent.data.image_meta.settled, undefined);
+
+    const rAct = await dispatcher.handle({
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: {
+        name: 'desktop_act',
+        arguments: {
+          app: 'QQMusic',
+          steps: [{ action: 'click', x: 710, y: 210 }],
+          final_inspect: true,
+          wait_settled: true,
+          settle_timeout_ms: 2000,
+        },
+      },
+    });
+    assert.equal(rAct.result.isError, false);
+    assert.equal(capCalls[1].waitSettled, true);
+    assert.equal(capCalls[1].settleTimeoutMs, 2000);
+    const meta = rAct.result.structuredContent.data.image_meta;
+    assert.equal(meta.settled, true);
+    assert.equal(meta.settle_ms, 520);
+    assert.equal(meta.frames_checked, 4);
+  } finally {
+    await dispatcher.close();
+  }
+});
