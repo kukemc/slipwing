@@ -15,6 +15,10 @@ function mockSpawn() {
     '  if (req.op === "ping") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true } }) + "\\n");',
     '  if (req.op === "show") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { state: "restored", foreground_kept: true, hwnd: req.hwnd } }) + "\\n");',
     '  if (req.op === "media") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { action: req.action, active: { app: req.app || "QQMusic.exe", title: "Track 1", status: "Playing" }, sessions: [] } }) + "\\n");',
+    '  if (req.op === "list_windows") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, windows: [{ id: "w-101", pid: 4321, app_name: "QQMusic.exe", title: "QQ音乐", class_name: "TXGuiFoundation", visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1200, height: 800 } }] } }) + "\\n");',
+    '  if (req.op === "fast_type") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, via: "win32_fast_type", hwnd: req.hwnd, length: req.text.length, clear: req.clear, submit: req.submit, restoreFocus: req.restoreFocus, restored_focus: true, restored_clipboard: true } }) + "\\n");',
+    '  if (req.op === "post_scroll") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, hwnd: req.hwnd, x: req.x, y: req.y, delta: req.delta, horizontal: req.horizontal, target_hwnd: req.hwnd } }) + "\\n");',
+    '  if (req.op === "post_hover") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, hwnd: req.hwnd, x: req.x, y: req.y, target_hwnd: req.hwnd } }) + "\\n");',
     '  if (req.op === "post_click") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, hwnd: req.hwnd, x: req.x, y: req.y, button: req.button, count: req.count, target_hwnd: req.hwnd, client_x: req.x, client_y: req.y } }) + "\\n");',
     '  if (req.op === "msaa_tree") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, count: 1, elapsed_ms: 8, truncated: false, hwnd: req.hwnd, maxNodes: req.maxNodes, maxDepth: req.maxDepth, timeoutMs: req.timeoutMs, query: req.query, controls: [{ name: "我喜欢", role: "button", x: 100, y: 620, width: 28, height: 28, cx: 114, cy: 634 }] } }) + "\\n");',
     '  if (req.op === "capture_window") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, base64: "AAAA", mimeType: "image/jpeg", bytes: 3, width: req.maxWidth, height: 450, windowWidth: 1200, windowHeight: 675, quality: req.quality, grid: req.grid, gridStep: req.gridStep, targetKb: req.targetKb, waitSettled: req.waitSettled, settleTimeoutMs: req.settleTimeoutMs, settlePollMs: req.settlePollMs, settleThreshold: req.settleThreshold, settleMinWaitMs: req.settleMinWaitMs, ...(req.waitSettled ? { settled: true, settle_ms: 480, frames_checked: 4 } : {}), hwnd: req.hwnd } }) + "\\n");',
@@ -133,6 +137,40 @@ test('msaaTree sends msaa_tree with defaults and custom query/budget options', a
     assert.equal(filtered.maxNodes, 60);
     assert.equal(filtered.maxDepth, 8);
     assert.equal(filtered.timeoutMs, 350);
+  } finally {
+    await worker.close();
+  }
+});
+
+
+test('listWindows, fastType, postScroll, and postHover forward normalized payloads', async () => {
+  const worker = createWinWorker({ spawn: () => mockSpawn(), platform: 'win32' });
+  try {
+    const lw = await worker.listWindows();
+    assert.equal(lw.ok, true);
+    assert.equal(lw.windows.length, 1);
+    assert.equal(lw.windows[0].class_name, 'TXGuiFoundation');
+
+    const ft = await worker.fastType({ hwnd: 'w-101', text: '你好世界', clear: true, submit: true });
+    assert.equal(ft.ok, true);
+    assert.equal(ft.via, 'win32_fast_type');
+    assert.equal(ft.hwnd, '101');
+    assert.equal(ft.length, 4);
+    assert.equal(ft.clear, true);
+    assert.equal(ft.submit, true);
+    assert.equal(ft.restoreFocus, true);
+
+    const ps = await worker.postScroll({ hwnd: 'w-101', x: 300.4, y: 400.6, delta: -240, horizontal: true });
+    assert.equal(ps.hwnd, '101');
+    assert.equal(ps.x, 300);
+    assert.equal(ps.y, 401);
+    assert.equal(ps.delta, -240);
+    assert.equal(ps.horizontal, true);
+
+    const ph = await worker.postHover({ hwnd: 'w-101', x: 120.2, y: 88.9 });
+    assert.equal(ph.hwnd, '101');
+    assert.equal(ph.x, 120);
+    assert.equal(ph.y, 89);
   } finally {
     await worker.close();
   }

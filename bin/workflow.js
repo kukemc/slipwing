@@ -418,6 +418,7 @@ async function runSmartCli(kind, values) {
       return await inspectWindow(deps, {
         target,
         mode: values.mode ?? 'auto',
+        msaaQuery: values['msaa-query'],
         ocr: Boolean(values.ocr),
         grid: values.grid !== undefined ? Boolean(values.grid) : true,
         gridStep: values['grid-step'] ? Number(values['grid-step']) : 100,

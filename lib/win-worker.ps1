@@ -25,6 +25,21 @@ Add-Type -Namespace Slipwing -Name WinWorkerApi -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint msg, System.IntPtr wParam, System.IntPtr lParam);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr h, System.IntPtr hdcBlt, uint nFlags);
+public delegate bool EnumWindowsProc(System.IntPtr hWnd, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetWindowTextLength(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool OpenClipboard(System.IntPtr hWndNewOwner);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool CloseClipboard();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EmptyClipboard();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsClipboardFormatAvailable(uint format);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetClipboardData(uint uFormat);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SetClipboardData(uint uFormat, System.IntPtr hMem);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GlobalAlloc(uint uFlags, System.UIntPtr dwBytes);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GlobalLock(System.IntPtr hMem);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GlobalUnlock(System.IntPtr hMem);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GlobalFree(System.IntPtr hMem);
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct POINT { public int X; public int Y; }
@@ -32,12 +47,73 @@ public struct POINT { public int X; public int Y; }
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct MOUSEINPUT {
+  public int dx;
+  public int dy;
+  public uint mouseData;
+  public uint dwFlags;
+  public uint time;
+  public System.IntPtr dwExtraInfo;
+}
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct KEYBDINPUT {
+  public ushort wVk;
+  public ushort wScan;
+  public uint dwFlags;
+  public uint time;
+  public System.IntPtr dwExtraInfo;
+}
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct HARDWAREINPUT {
+  public uint uMsg;
+  public ushort wParamL;
+  public ushort wParamH;
+}
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)]
+public struct INPUTUNION {
+  [System.Runtime.InteropServices.FieldOffset(0)] public MOUSEINPUT mi;
+  [System.Runtime.InteropServices.FieldOffset(0)] public KEYBDINPUT ki;
+  [System.Runtime.InteropServices.FieldOffset(0)] public HARDWAREINPUT hi;
+}
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct INPUT {
+  public uint type;
+  public INPUTUNION u;
+}
+
 public class ClickResult {
   public long TargetHwnd;
   public int ClientX;
   public int ClientY;
   public int ScreenX;
   public int ScreenY;
+}
+
+public class WindowInfo {
+  public string Id;
+  public uint Pid;
+  public string AppName;
+  public string Title;
+  public string ClassName;
+  public bool Visible;
+  public bool Minimized;
+  public int X;
+  public int Y;
+  public int Width;
+  public int Height;
+}
+
+public class FastTypeResult {
+  public bool Ok;
+  public bool RestoredFocus;
+  public bool RestoredClipboard;
+  public int Length;
+  public bool Submit;
 }
 
 public static void EnableDpiAwareness() {
@@ -59,14 +135,14 @@ static void Post(System.IntPtr h, uint msg, int wParam, System.IntPtr lParam) {
   }
 }
 
-public static ClickResult PostClick(long hwndValue, int x, int y, string button, int count) {
+static System.IntPtr ResolveTargetChild(long hwndValue, int x, int y, out int sx, out int sy, out POINT client) {
   System.IntPtr hwnd = new System.IntPtr(hwndValue);
   if (!IsWindow(hwnd)) throw new System.InvalidOperationException("Window handle is not valid.");
   if (IsIconic(hwnd)) throw new System.InvalidOperationException("Window is minimized.");
   RECT rect;
   if (!GetWindowRect(hwnd, out rect)) throw new System.InvalidOperationException("GetWindowRect failed.");
-  int sx = rect.Left + x;
-  int sy = rect.Top + y;
+  sx = rect.Left + x;
+  sy = rect.Top + y;
   System.IntPtr target = hwnd;
   for (int depth = 0; depth < 32; depth++) {
     POINT local = new POINT();
@@ -78,10 +154,232 @@ public static ClickResult PostClick(long hwndValue, int x, int y, string button,
     if (child == System.IntPtr.Zero || child == target) break;
     target = child;
   }
-  POINT client = new POINT();
+  client = new POINT();
   client.X = sx;
   client.Y = sy;
   if (!ScreenToClient(target, ref client)) throw new System.InvalidOperationException("ScreenToClient failed.");
+  return target;
+}
+
+public static WindowInfo[] ListWindows() {
+  System.Collections.Generic.List<WindowInfo> list = new System.Collections.Generic.List<WindowInfo>();
+  System.Collections.Generic.Dictionary<uint, string> procCache = new System.Collections.Generic.Dictionary<uint, string>();
+  EnumWindows(delegate(System.IntPtr h, System.IntPtr lp) {
+    if (!IsWindowVisible(h)) return true;
+    int tlen = GetWindowTextLength(h);
+    string title = "";
+    if (tlen > 0) {
+      System.Text.StringBuilder sb = new System.Text.StringBuilder(tlen + 1);
+      GetWindowText(h, sb, sb.Capacity);
+      title = sb.ToString();
+    }
+    RECT r;
+    if (!GetWindowRect(h, out r)) return true;
+    int w = r.Right - r.Left;
+    int hgt = r.Bottom - r.Top;
+    bool minimized = IsIconic(h);
+    if (title.Length == 0 && (w <= 1 || hgt <= 1)) return true;
+    System.Text.StringBuilder cls = new System.Text.StringBuilder(256);
+    int clen = GetClassName(h, cls, cls.Capacity);
+    string className = clen > 0 ? cls.ToString() : "";
+    uint pid = 0;
+    GetWindowThreadProcessId(h, out pid);
+    string appName;
+    if (!procCache.TryGetValue(pid, out appName)) {
+      appName = "";
+      try {
+        System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById((int)pid);
+        if (p != null && !string.IsNullOrEmpty(p.ProcessName)) appName = p.ProcessName + ".exe";
+      } catch (System.Exception) {}
+      procCache[pid] = appName;
+    }
+    WindowInfo info = new WindowInfo();
+    info.Id = "w-" + h.ToInt64().ToString();
+    info.Pid = pid;
+    info.AppName = appName;
+    info.Title = title;
+    info.ClassName = className;
+    info.Visible = true;
+    info.Minimized = minimized;
+    info.X = r.Left;
+    info.Y = r.Top;
+    info.Width = w;
+    info.Height = hgt;
+    list.Add(info);
+    return true;
+  }, System.IntPtr.Zero);
+  return list.ToArray();
+}
+
+static bool TryOpenClipboard() {
+  for (int i = 0; i < 6; i++) {
+    if (OpenClipboard(System.IntPtr.Zero)) return true;
+    System.Threading.Thread.Sleep(10);
+  }
+  return false;
+}
+
+static string GetClipboardUnicodeText() {
+  if (!TryOpenClipboard()) return null;
+  try {
+    if (!IsClipboardFormatAvailable(13)) return null;
+    System.IntPtr hData = GetClipboardData(13);
+    if (hData == System.IntPtr.Zero) return null;
+    System.IntPtr ptr = GlobalLock(hData);
+    if (ptr == System.IntPtr.Zero) return null;
+    try {
+      return System.Runtime.InteropServices.Marshal.PtrToStringUni(ptr);
+    } finally {
+      GlobalUnlock(hData);
+    }
+  } finally {
+    CloseClipboard();
+  }
+}
+
+static bool SetClipboardUnicodeText(string text) {
+  if (!TryOpenClipboard()) return false;
+  try {
+    EmptyClipboard();
+    string s = text == null ? "" : text;
+    char[] chars = s.ToCharArray();
+    uint bytes = (uint)((chars.Length + 1) * 2);
+    // GMEM_MOVEABLE (0x0002) | GMEM_ZEROINIT (0x0040)
+    System.IntPtr hMem = GlobalAlloc(0x0042, new System.UIntPtr(bytes));
+    if (hMem == System.IntPtr.Zero) return false;
+    System.IntPtr ptr = GlobalLock(hMem);
+    if (ptr == System.IntPtr.Zero) {
+      GlobalFree(hMem);
+      return false;
+    }
+    try {
+      if (chars.Length > 0) System.Runtime.InteropServices.Marshal.Copy(chars, 0, ptr, chars.Length);
+    } finally {
+      GlobalUnlock(hMem);
+    }
+    if (SetClipboardData(13, hMem) == System.IntPtr.Zero) {
+      GlobalFree(hMem);
+      return false;
+    }
+    return true;
+  } finally {
+    CloseClipboard();
+  }
+}
+
+static INPUT MakeKeyInput(ushort vk, bool keyUp) {
+  INPUT inp = new INPUT();
+  inp.type = 1; // INPUT_KEYBOARD
+  inp.u.ki.wVk = vk;
+  inp.u.ki.wScan = 0;
+  inp.u.ki.dwFlags = keyUp ? 0x0002u : 0u;
+  inp.u.ki.time = 0;
+  inp.u.ki.dwExtraInfo = System.IntPtr.Zero;
+  return inp;
+}
+
+static void SendSingleKey(ushort vk) {
+  INPUT[] inputs = new INPUT[2];
+  inputs[0] = MakeKeyInput(vk, false);
+  inputs[1] = MakeKeyInput(vk, true);
+  SendInput((uint)inputs.Length, inputs, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
+}
+
+static void SendKeyCombo(ushort modVk, ushort keyVk) {
+  INPUT[] inputs = new INPUT[4];
+  inputs[0] = MakeKeyInput(modVk, false);
+  inputs[1] = MakeKeyInput(keyVk, false);
+  inputs[2] = MakeKeyInput(keyVk, true);
+  inputs[3] = MakeKeyInput(modVk, true);
+  SendInput((uint)inputs.Length, inputs, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
+}
+
+public static FastTypeResult FastType(long hwndValue, string text, bool clear, bool submit, bool restoreFocus) {
+  System.IntPtr hwnd = new System.IntPtr(hwndValue);
+  if (!IsWindow(hwnd)) throw new System.InvalidOperationException("Window handle is not valid.");
+  if (IsIconic(hwnd)) throw new System.InvalidOperationException("Window is minimized.");
+  string s = text == null ? "" : text;
+  string prevClip = GetClipboardUnicodeText();
+  if (s.Length > 0 && !SetClipboardUnicodeText(s)) {
+    throw new System.InvalidOperationException("Failed to set clipboard for fast_type.");
+  }
+  System.IntPtr prevFg = GetForegroundWindow();
+  bool restoredFocus = false;
+  bool restoredClip = false;
+  try {
+    AllowSetForegroundWindow(-1);
+    SetForegroundWindow(hwnd);
+    System.Threading.Thread.Sleep(25);
+    if (clear) {
+      SendKeyCombo(0x11, 0x41); // Ctrl+A
+      System.Threading.Thread.Sleep(15);
+      SendSingleKey(0x08);      // Backspace
+      System.Threading.Thread.Sleep(15);
+    }
+    if (s.Length > 0) {
+      SendKeyCombo(0x11, 0x56); // Ctrl+V
+      System.Threading.Thread.Sleep(35);
+    }
+    if (submit) {
+      SendSingleKey(0x0D);      // Return
+      System.Threading.Thread.Sleep(15);
+    }
+  } finally {
+    if (restoreFocus && prevFg != System.IntPtr.Zero && prevFg != hwnd) {
+      AllowSetForegroundWindow(-1);
+      restoredFocus = SetForegroundWindow(prevFg);
+    }
+    if (prevClip != null) {
+      restoredClip = SetClipboardUnicodeText(prevClip);
+    }
+  }
+  FastTypeResult res = new FastTypeResult();
+  res.Ok = true;
+  res.RestoredFocus = restoredFocus;
+  res.RestoredClipboard = restoredClip;
+  res.Length = s.Length;
+  res.Submit = submit;
+  return res;
+}
+
+public static ClickResult PostScroll(long hwndValue, int x, int y, int delta, bool horizontal) {
+  int sx, sy;
+  POINT client;
+  System.IntPtr target = ResolveTargetChild(hwndValue, x, y, out sx, out sy, out client);
+  POINT screenPt = new POINT();
+  screenPt.X = sx;
+  screenPt.Y = sy;
+  Post(target, 0x0200, 0, PackPoint(client));
+  uint msg = horizontal ? 0x020Eu : 0x020Au;
+  int wParam = ((int)(short)delta) << 16;
+  Post(target, msg, wParam, PackPoint(screenPt));
+  ClickResult result = new ClickResult();
+  result.TargetHwnd = target.ToInt64();
+  result.ClientX = client.X;
+  result.ClientY = client.Y;
+  result.ScreenX = sx;
+  result.ScreenY = sy;
+  return result;
+}
+
+public static ClickResult PostHover(long hwndValue, int x, int y) {
+  int sx, sy;
+  POINT client;
+  System.IntPtr target = ResolveTargetChild(hwndValue, x, y, out sx, out sy, out client);
+  Post(target, 0x0200, 0, PackPoint(client));
+  ClickResult result = new ClickResult();
+  result.TargetHwnd = target.ToInt64();
+  result.ClientX = client.X;
+  result.ClientY = client.Y;
+  result.ScreenX = sx;
+  result.ScreenY = sy;
+  return result;
+}
+
+public static ClickResult PostClick(long hwndValue, int x, int y, string button, int count) {
+  int sx, sy;
+  POINT client;
+  System.IntPtr target = ResolveTargetChild(hwndValue, x, y, out sx, out sy, out client);
   System.IntPtr lp = PackPoint(client);
   string btn = button == null ? "left" : button.ToLowerInvariant();
   uint down, up, dbl;
@@ -613,6 +911,80 @@ function Parse-Hwnd($value) {
   throw "Not a window id: $s"
 }
 
+function Handle-ListWindows($req) {
+  $items = $api::ListWindows()
+  $out = New-Object System.Collections.ArrayList
+  foreach ($w in $items) {
+    [void]$out.Add(@{
+      id = $w.Id
+      pid = [int]$w.Pid
+      app_name = $w.AppName
+      title = $w.Title
+      class_name = $w.ClassName
+      visible = [bool]$w.Visible
+      minimized = [bool]$w.Minimized
+      bounds = @{
+        x = [int]$w.X
+        y = [int]$w.Y
+        width = [int]$w.Width
+        height = [int]$w.Height
+      }
+    })
+  }
+  return @{ ok = $true; windows = @($out.ToArray()) }
+}
+
+function Handle-FastType($req) {
+  $hwnd = Parse-Hwnd $req.hwnd
+  $text = if ($null -ne $req.text) { [string]$req.text } else { '' }
+  $clear = [bool]$req.clear
+  $submit = [bool]$req.submit
+  $restoreFocus = if ($null -ne $req.restoreFocus) { [bool]$req.restoreFocus } else { $true }
+  $r = $api::FastType($hwnd, $text, $clear, $submit, $restoreFocus)
+  return @{
+    ok = [bool]$r.Ok
+    via = 'win32_fast_type'
+    length = [int]$r.Length
+    submit = [bool]$r.Submit
+    restored_focus = [bool]$r.RestoredFocus
+    restored_clipboard = [bool]$r.RestoredClipboard
+  }
+}
+
+function Handle-PostScroll($req) {
+  $hwnd = Parse-Hwnd $req.hwnd
+  $x = [int][Math]::Round([double]$req.x)
+  $y = [int][Math]::Round([double]$req.y)
+  $delta = if ($null -ne $req.delta -and [string]$req.delta -ne '') { [int][Math]::Round([double]$req.delta) } else { -360 }
+  $horizontal = [bool]$req.horizontal
+  $r = $api::PostScroll($hwnd, $x, $y, $delta, $horizontal)
+  return @{
+    ok = $true
+    target_hwnd = [string]$r.TargetHwnd
+    client_x = [int]$r.ClientX
+    client_y = [int]$r.ClientY
+    screen_x = [int]$r.ScreenX
+    screen_y = [int]$r.ScreenY
+    delta = $delta
+    horizontal = $horizontal
+  }
+}
+
+function Handle-PostHover($req) {
+  $hwnd = Parse-Hwnd $req.hwnd
+  $x = [int][Math]::Round([double]$req.x)
+  $y = [int][Math]::Round([double]$req.y)
+  $r = $api::PostHover($hwnd, $x, $y)
+  return @{
+    ok = $true
+    target_hwnd = [string]$r.TargetHwnd
+    client_x = [int]$r.ClientX
+    client_y = [int]$r.ClientY
+    screen_x = [int]$r.ScreenX
+    screen_y = [int]$r.ScreenY
+  }
+}
+
 function Handle-PostClick($req) {
   $hwnd = Parse-Hwnd $req.hwnd
   $x = [int][Math]::Round([double]$req.x)
@@ -966,6 +1338,10 @@ function Handle-MsaaTree($req) {
       'window_class'   { Handle-WindowClass $req }
       'media'          { Handle-Media $req }
       'process_image'  { Handle-ProcessImage $req }
+      'list_windows'   { Handle-ListWindows $req }
+      'fast_type'      { Handle-FastType $req }
+      'post_scroll'    { Handle-PostScroll $req }
+      'post_hover'     { Handle-PostHover $req }
       'post_click'     { Handle-PostClick $req }
       'capture_window' { Handle-CaptureWindow $req }
       'msaa_tree'      { Handle-MsaaTree $req }

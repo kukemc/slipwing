@@ -446,3 +446,108 @@ test('runActPipeline clicks by name via MSAA + win32_post on self-drawn windows'
   assert.equal(res.steps[0].matched, '我喜欢');
   assert.deepEqual(res.steps[0].coords, { x: 114, y: 634 });
 });
+
+
+test('inspectWindow uses warm worker.listWindows, skips getWindowClass when class_name present, and supports zero-image mode: msaa', async () => {
+  let adCalls = 0;
+  let getClassCalls = 0;
+  let msaaOpts = null;
+  const ad = async () => { adCalls++; throw new Error('ad should not be called'); };
+  const worker = {
+    listWindows: async () => ({
+      ok: true,
+      windows: [{ id: 'w-201', pid: 2010, app_name: 'QQMusic.exe', title: 'QQ音乐', class_name: 'TXGuiFoundation', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1200, height: 800 } }],
+    }),
+    getWindowClass: async () => { getClassCalls++; return { class_name: 'TXGuiFoundation' }; },
+    msaaTree: async opts => {
+      msaaOpts = opts;
+      return {
+        ok: true,
+        count: 1,
+        elapsed_ms: 12,
+        truncated: false,
+        controls: [{ name: '喜欢·857', role: 'button', x: 30, y: 256, width: 168, height: 28, cx: 114, cy: 270 }],
+      };
+    },
+  };
+
+  const res = await inspectWindow({ ad, worker, strategyCache: new Map() }, {
+    target: { app: 'QQMusic' },
+    mode: 'msaa',
+    msaaQuery: '喜欢',
+  });
+  assert.equal(adCalls, 0);
+  assert.equal(getClassCalls, 0);
+  assert.equal(res.mode, 'msaa');
+  assert.equal(res.image, undefined);
+  assert.equal(res.uia, undefined);
+  assert.equal(msaaOpts.query, '喜欢');
+  assert.equal(res.msaa_controls.length, 1);
+  assert.equal(res.msaa_controls[0].name, '喜欢·857');
+  assert.equal(res.msaa_meta.elapsed_ms, 12);
+});
+
+test('runActPipeline supports fastType, scroll, hover, MSAA fallback on Electron, and polling verify.media', async () => {
+  const calls = [];
+  let mediaPoll = 0;
+  const ad = async args => {
+    calls.push(['ad', args]);
+    if (args[0] === 'snapshot') return { tree: { role: 'window', name: 'QQ', children: [] } };
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    listWindows: async () => ({
+      ok: true,
+      windows: [{ id: 'w-301', pid: 3010, app_name: 'QQ.exe', title: 'QQ', class_name: 'Chrome_WidgetWin_1', visible: true, minimized: false, bounds: { x: 10, y: 20, width: 1000, height: 700 } }],
+    }),
+    msaaTree: async opts => {
+      calls.push(['msaaTree', opts]);
+      return {
+        ok: true,
+        count: 1,
+        elapsed_ms: 7,
+        truncated: false,
+        controls: [{ name: '发送', role: 'button', x: 800, y: 600, width: 60, height: 30, cx: 830, cy: 615 }],
+      };
+    },
+    postClick: async opts => { calls.push(['postClick', opts]); return { ok: true }; },
+    postHover: async opts => { calls.push(['postHover', opts]); return { ok: true }; },
+    postScroll: async opts => { calls.push(['postScroll', opts]); return { ok: true }; },
+    fastType: async opts => { calls.push(['fastType', opts]); return { ok: true, via: 'win32_fast_type', length: opts.text.length, submit: opts.submit }; },
+    media: async () => {
+      mediaPoll++;
+      if (mediaPoll < 3) {
+        return { active: { app: 'QQMusic.exe', status: 'Changing', title: 'Old Track', artist: 'Old Artist' } };
+      }
+      return { active: { app: 'QQMusic.exe', status: 'Playing', title: 'Target Song', artist: 'Favorite Artist' } };
+    },
+  };
+
+  const res = await runActPipeline({ ad, worker, strategyCache: new Map() }, {
+    target: { app: 'QQ' },
+    steps: [
+      { action: 'hover', x: 200, y: 300 },
+      { action: 'scroll', x: 200, y: 300, direction: 'down', lines: 3 },
+      { action: 'scroll', x: 200, y: 300, direction: 'up', lines: 2 },
+      { action: 'type', x: 250, y: 620, text: '测试输入', clear: true, submit: true },
+      { action: 'click', name: '发送' },
+      { action: 'verify', media: { status: 'Playing', titleContains: 'target song', artistContains: 'favorite', timeoutMs: 800, pollMs: 25 } },
+    ],
+  });
+
+  assert.equal(res.steps[0].via, 'win32_post');
+  assert.deepEqual(res.steps[0].coords, { x: 200, y: 300 });
+  assert.equal(res.steps[1].delta, -360);
+  assert.equal(res.steps[1].horizontal, false);
+  assert.equal(res.steps[2].delta, 240);
+  assert.equal(res.steps[3].via, 'win32_fast_type');
+  assert.equal(res.steps[3].submit, true);
+  assert.equal(res.steps[4].via, 'msaa_post');
+  assert.equal(res.steps[4].matched, '发送');
+  assert.equal(res.steps[5].ok, true);
+  assert.equal(res.steps[5].checks.media.ok, true);
+  assert.equal(res.steps[5].checks.media.attempts, 3);
+  assert.equal(res.steps[5].checks.media.active.title, 'Target Song');
+  // Ensure fastType handled submit directly without an extra ad press Return
+  assert.equal(calls.filter(c => c[0] === 'ad' && c[1][0] === 'press').length, 0);
+});

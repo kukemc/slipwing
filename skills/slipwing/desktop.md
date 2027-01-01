@@ -9,10 +9,11 @@ with a `run` script, UIA control names, or OCR. Use the fast path, normally in 1
    ~160 ms compact (~36 KB) picture with a window-pixel coordinate grid, and silently restores a minimized window
    behind the foreground. Prefer `--app` or `--pid` over `--title` when the app rewrites its title.
 2. **Act** with `slipwing act --app NAME --steps JSON --final-inspect` (MCP: `desktop_act`), the primary tool for
-   all interactive clicks, typing, navigation and verification (1-5 ms background clicks). On self-drawn apps
-   (QQ Music, DirectUI, Electron, Chinese UIs) read the exact `(x, y)` from the grid and click
-   `{"action":"click","x":X,"y":Y}`. Do not try OCR text clicks or UIA name clicks first there: Chinese OCR is often
-   wrong, and a coordinate click sent to an older name-based command fails asking for a control name.
+   all interactive clicks, scrolling, hovering, fast IME-safe typing, navigation and verification (1-5 ms background
+   `click`/`scroll`/`hover`). On self-drawn apps (QQ Music, DirectUI) use `{"action":"click","name":"..."}` for MSAA
+   controls (or `mode: "msaa"` in `desktop_inspect` for a zero-image control tree), and read exact `(x, y)` from the
+   grid for offscreen/canvas regions. Background scrolling uses `{"action":"scroll","x":X,"y":Y,"direction":"down","lines":3}`
+   (or raw `delta`), and hover uses `{"action":"hover","x":X,"y":Y}`. Do not try OCR text clicks first on Chinese UIs.
 3. **Network-loaded pages** (playlists, search results, recommendations) show a grey skeleton first. Add
    `--wait-settled` / `wait_settled: true` together with `--final-inspect` / `final_inspect: true`, so the picture
    that comes back is the loaded page and you never read coordinates off a skeleton.
