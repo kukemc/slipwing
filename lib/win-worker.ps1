@@ -5,20 +5,18 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 Add-Type -AssemblyName System.Drawing
+# MemberDefinition is placed inside a generated class, so it cannot contain using directives.
+# Windows PowerShell 5.1 compiles that literally and fails; qualify every type instead.
 Add-Type -Namespace Slipwing -Name WinWorkerApi -MemberDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-
-[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
-[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder lpClassName, int nMaxCount);
-[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-[DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr h, int cmd);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr h, System.IntPtr after, int x, int y, int cx, int cy, uint flags);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindow(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetClassName(System.IntPtr h, System.Text.StringBuilder lpClassName, int nMaxCount);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
 '@
 
 $api = [Slipwing.WinWorkerApi]
@@ -239,7 +237,7 @@ function Handle-ProcessImage($req) {
 [Console]::Out.WriteLine((@{ ready = $true; pid = $PID } | ConvertTo-Json -Compress))
 [Console]::Out.Flush()
 
-while ($null -ne ($line = [Console]::In.ReadLine())) {
+:workerLoop while ($null -ne ($line = [Console]::In.ReadLine())) {
   $trimmed = $line.Trim()
   if (-not $trimmed) { continue }
   $id = $null
@@ -264,7 +262,8 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       'exit'           {
         [Console]::Out.WriteLine((@{ id = $id; ok = $true; data = @{ bye = $true } } | ConvertTo-Json -Compress))
         [Console]::Out.Flush()
-        break
+        # break inside switch only leaves the switch; the label leaves the read loop so the process exits.
+        break workerLoop
       }
       default          { throw "Unknown op: $op" }
     }
