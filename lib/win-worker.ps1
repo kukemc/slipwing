@@ -40,6 +40,12 @@ public delegate bool EnumWindowsProc(System.IntPtr hWnd, System.IntPtr lParam);
 [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GlobalUnlock(System.IntPtr hMem);
 [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GlobalFree(System.IntPtr hMem);
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool BringWindowToTop(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern System.IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(System.IntPtr hObject);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern bool QueryFullProcessImageName(System.IntPtr hProcess, uint dwFlags, System.Text.StringBuilder lpExeName, ref uint lpdwSize);
 
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct POINT { public int X; public int Y; }
@@ -187,10 +193,18 @@ public static WindowInfo[] ListWindows() {
     string appName;
     if (!procCache.TryGetValue(pid, out appName)) {
       appName = "";
-      try {
-        System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById((int)pid);
-        if (p != null && !string.IsNullOrEmpty(p.ProcessName)) appName = p.ProcessName + ".exe";
-      } catch (System.Exception) {}
+      System.IntPtr hProc = OpenProcess(0x1000u, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+      if (hProc != System.IntPtr.Zero) {
+        try {
+          System.Text.StringBuilder pathBuf = new System.Text.StringBuilder(512);
+          uint size = (uint)pathBuf.Capacity;
+          if (QueryFullProcessImageName(hProc, 0u, pathBuf, ref size) && size > 0) {
+            appName = System.IO.Path.GetFileName(pathBuf.ToString());
+          }
+        } finally {
+          CloseHandle(hProc);
+        }
+      }
       procCache[pid] = appName;
     }
     WindowInfo info = new WindowInfo();
@@ -242,8 +256,8 @@ static bool SetClipboardUnicodeText(string text) {
   try {
     EmptyClipboard();
     string s = text == null ? "" : text;
-    char[] chars = s.ToCharArray();
-    uint bytes = (uint)((chars.Length + 1) * 2);
+    byte[] utf16 = System.Text.Encoding.Unicode.GetBytes(s);
+    uint bytes = (uint)(utf16.Length + 2);
     // GMEM_MOVEABLE (0x0002) | GMEM_ZEROINIT (0x0040)
     System.IntPtr hMem = GlobalAlloc(0x0042, new System.UIntPtr(bytes));
     if (hMem == System.IntPtr.Zero) return false;
@@ -253,7 +267,7 @@ static bool SetClipboardUnicodeText(string text) {
       return false;
     }
     try {
-      if (chars.Length > 0) System.Runtime.InteropServices.Marshal.Copy(chars, 0, ptr, chars.Length);
+      if (utf16.Length > 0) System.Runtime.InteropServices.Marshal.Copy(utf16, 0, ptr, utf16.Length);
     } finally {
       GlobalUnlock(hMem);
     }
@@ -294,6 +308,30 @@ static void SendKeyCombo(ushort modVk, ushort keyVk) {
   SendInput((uint)inputs.Length, inputs, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
 }
 
+static bool ForceForeground(System.IntPtr target) {
+  if (target == System.IntPtr.Zero || !IsWindow(target)) return false;
+  if (GetForegroundWindow() == target) return true;
+  AllowSetForegroundWindow(-1);
+  if (SetForegroundWindow(target) && GetForegroundWindow() == target) return true;
+  System.IntPtr curFg = GetForegroundWindow();
+  uint dummy;
+  uint myTid = GetCurrentThreadId();
+  uint fgTid = curFg != System.IntPtr.Zero ? GetWindowThreadProcessId(curFg, out dummy) : 0u;
+  uint tgtTid = GetWindowThreadProcessId(target, out dummy);
+  bool attachedFg = false;
+  bool attachedTgt = false;
+  try {
+    if (fgTid != 0 && fgTid != myTid) attachedFg = AttachThreadInput(myTid, fgTid, true);
+    if (tgtTid != 0 && tgtTid != myTid) attachedTgt = AttachThreadInput(myTid, tgtTid, true);
+    BringWindowToTop(target);
+    SetForegroundWindow(target);
+  } finally {
+    if (attachedTgt) AttachThreadInput(myTid, tgtTid, false);
+    if (attachedFg) AttachThreadInput(myTid, fgTid, false);
+  }
+  return GetForegroundWindow() == target;
+}
+
 public static FastTypeResult FastType(long hwndValue, string text, bool clear, bool submit, bool restoreFocus) {
   System.IntPtr hwnd = new System.IntPtr(hwndValue);
   if (!IsWindow(hwnd)) throw new System.InvalidOperationException("Window handle is not valid.");
@@ -307,8 +345,7 @@ public static FastTypeResult FastType(long hwndValue, string text, bool clear, b
   bool restoredFocus = false;
   bool restoredClip = false;
   try {
-    AllowSetForegroundWindow(-1);
-    SetForegroundWindow(hwnd);
+    ForceForeground(hwnd);
     System.Threading.Thread.Sleep(25);
     if (clear) {
       SendKeyCombo(0x11, 0x41); // Ctrl+A
@@ -326,8 +363,7 @@ public static FastTypeResult FastType(long hwndValue, string text, bool clear, b
     }
   } finally {
     if (restoreFocus && prevFg != System.IntPtr.Zero && prevFg != hwnd) {
-      AllowSetForegroundWindow(-1);
-      restoredFocus = SetForegroundWindow(prevFg);
+      restoredFocus = ForceForeground(prevFg);
     }
     if (prevClip != null) {
       restoredClip = SetClipboardUnicodeText(prevClip);
