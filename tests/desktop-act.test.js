@@ -117,3 +117,57 @@ test('runMedia validates actions and delegates to warm worker', async () => {
   assert.equal(res.app, 'QQMusic');
   await assert.rejects(() => runMedia({ worker }, { action: 'rewind' }), /Invalid media action/);
 });
+
+test('runActPipeline posts coordinate clicks through the warm Win32 worker without capturing a frame', async () => {
+  const calls = [];
+  const posted = [];
+  const ad = async args => {
+    calls.push(args[0]);
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-77', pid: 9001, app_name: 'QQMusic.exe', title: 'Song Playing', visible: true, minimized: false, bounds: { x: 10, y: 10, width: 800, height: 600 } }];
+    }
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    postClick: async opts => { posted.push(opts); return { ok: true, target_hwnd: '77', client_x: opts.x, client_y: opts.y }; },
+    media: async () => ({ action: 'status', active: { app: 'QQMusic.exe', status: 'Playing', title: 'Song Playing' }, sessions: [] }),
+  };
+  const res = await runActPipeline({ ad, worker, strategyCache: new Map() }, {
+    target: { app: 'QQMusic' },
+    steps: [
+      { action: 'click', x: 75, y: 286 },
+      { action: 'click', x: 320.4, y: 207.6, button: 'left', count: 1 },
+      { action: 'verify', media: { status: 'Playing' } },
+    ],
+  });
+  assert.equal(res.steps[0].via, 'win32_post');
+  assert.equal(res.steps[1].via, 'win32_post');
+  assert.deepEqual(posted.map(p => [p.hwnd, p.x, p.y]), [['w-77', 75, 286], ['w-77', 320, 208]]);
+  assert.ok(!calls.includes('screenshot'), 'fast path must not capture a frame');
+  assert.ok(!calls.includes('mouse-click'), 'fast path must not spawn agent-desktop mouse-click');
+});
+
+test('runActPipeline falls back to agent-desktop mouse-click --post when worker.postClick throws', async () => {
+  const trace = [];
+  const png = makePng(40, 40, [10, 10, 10]);
+  const ad = async args => {
+    trace.push(args.join(' '));
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-77', pid: 9001, app_name: 'QQMusic.exe', title: 'Song Playing', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 40, height: 40 } }];
+    }
+    if (args[0] === 'screenshot') return { data: png.toString('base64'), width: 40, height: 40, scale_factor: 1 };
+    if (args[0] === 'mouse-click') return { ok: true };
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    postClick: async () => { throw new Error('worker post_click failed'); },
+  };
+  const res = await runActPipeline({ ad, worker, strategyCache: new Map() }, {
+    target: { app: 'QQMusic' },
+    steps: [{ action: 'click', x: 12, y: 18 }],
+  });
+  assert.equal(res.steps[0].via, 'post');
+  assert.ok(trace.some(line => line.startsWith('mouse-click --post --frame ') && line.endsWith(' --xy 12,18')));
+});

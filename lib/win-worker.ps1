@@ -17,9 +17,98 @@ Add-Type -Namespace Slipwing -Name WinWorkerApi -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetClassName(System.IntPtr h, System.Text.StringBuilder lpClassName, int nMaxCount);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr value);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr h, out RECT rect);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ScreenToClient(System.IntPtr h, ref POINT pt);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr ChildWindowFromPointEx(System.IntPtr parent, POINT pt, uint flags);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint msg, System.IntPtr wParam, System.IntPtr lParam);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct POINT { public int X; public int Y; }
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+public class ClickResult {
+  public long TargetHwnd;
+  public int ClientX;
+  public int ClientY;
+  public int ScreenX;
+  public int ScreenY;
+}
+
+public static void EnableDpiAwareness() {
+  try {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    if (SetProcessDpiAwarenessContext(new System.IntPtr(-4))) return;
+  } catch (System.Exception) {}
+  try { SetProcessDPIAware(); } catch (System.Exception) {}
+}
+
+static System.IntPtr PackPoint(POINT pt) {
+  int packed = ((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF);
+  return new System.IntPtr(packed);
+}
+
+static void Post(System.IntPtr h, uint msg, int wParam, System.IntPtr lParam) {
+  if (!PostMessage(h, msg, new System.IntPtr(wParam), lParam)) {
+    throw new System.InvalidOperationException("PostMessage failed for message 0x" + msg.ToString("X4"));
+  }
+}
+
+public static ClickResult PostClick(long hwndValue, int x, int y, string button, int count) {
+  System.IntPtr hwnd = new System.IntPtr(hwndValue);
+  if (!IsWindow(hwnd)) throw new System.InvalidOperationException("Window handle is not valid.");
+  if (IsIconic(hwnd)) throw new System.InvalidOperationException("Window is minimized.");
+  RECT rect;
+  if (!GetWindowRect(hwnd, out rect)) throw new System.InvalidOperationException("GetWindowRect failed.");
+  int sx = rect.Left + x;
+  int sy = rect.Top + y;
+  System.IntPtr target = hwnd;
+  for (int depth = 0; depth < 32; depth++) {
+    POINT local = new POINT();
+    local.X = sx;
+    local.Y = sy;
+    if (!ScreenToClient(target, ref local)) break;
+    // CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+    System.IntPtr child = ChildWindowFromPointEx(target, local, 0x0001 | 0x0002 | 0x0004);
+    if (child == System.IntPtr.Zero || child == target) break;
+    target = child;
+  }
+  POINT client = new POINT();
+  client.X = sx;
+  client.Y = sy;
+  if (!ScreenToClient(target, ref client)) throw new System.InvalidOperationException("ScreenToClient failed.");
+  System.IntPtr lp = PackPoint(client);
+  string btn = button == null ? "left" : button.ToLowerInvariant();
+  uint down, up, dbl;
+  int downW;
+  if (btn == "right") { down = 0x0204; up = 0x0205; dbl = 0x0206; downW = 0x0002; }
+  else if (btn == "middle") { down = 0x0207; up = 0x0208; dbl = 0x0209; downW = 0x0010; }
+  else if (btn == "left" || btn == "") { down = 0x0201; up = 0x0202; dbl = 0x0203; downW = 0x0001; }
+  else throw new System.ArgumentException("Unknown mouse button: " + button);
+  if (count < 1) count = 1;
+  Post(target, 0x0200, 0, lp);
+  for (int i = 0; i < count; i++) {
+    if (i > 0) System.Threading.Thread.Sleep(15);
+    uint press = (i == 0) ? down : dbl;
+    Post(target, press, downW, lp);
+    Post(target, up, 0, lp);
+  }
+  ClickResult result = new ClickResult();
+  result.TargetHwnd = target.ToInt64();
+  result.ClientX = client.X;
+  result.ClientY = client.Y;
+  result.ScreenX = sx;
+  result.ScreenY = sy;
+  return result;
+}
 '@
 
 $api = [Slipwing.WinWorkerApi]
+[Slipwing.WinWorkerApi]::EnableDpiAwareness()
 $script:SmtcLoaded = $false
 
 function Ensure-Smtc {
@@ -233,6 +322,31 @@ function Handle-ProcessImage($req) {
   }
 }
 
+
+function Parse-Hwnd($value) {
+  $s = [string]$value
+  if ($s -match '^w-(\d+)$') { return [long]$Matches[1] }
+  if ($s -match '^-?\d+$') { return [long]$s }
+  throw "Not a window id: $s"
+}
+
+function Handle-PostClick($req) {
+  $hwnd = Parse-Hwnd $req.hwnd
+  $x = [int][Math]::Round([double]$req.x)
+  $y = [int][Math]::Round([double]$req.y)
+  $button = if ($req.button) { [string]$req.button } else { 'left' }
+  $count = if ($null -ne $req.count -and [string]$req.count -ne '') { [int]$req.count } else { 1 }
+  $r = $api::PostClick($hwnd, $x, $y, $button, $count)
+  return @{
+    ok = $true
+    target_hwnd = [string]$r.TargetHwnd
+    client_x = [int]$r.ClientX
+    client_y = [int]$r.ClientY
+    screen_x = [int]$r.ScreenX
+    screen_y = [int]$r.ScreenY
+  }
+}
+
 # Signal readiness
 [Console]::Out.WriteLine((@{ ready = $true; pid = $PID } | ConvertTo-Json -Compress))
 [Console]::Out.Flush()
@@ -259,6 +373,7 @@ function Handle-ProcessImage($req) {
       'window_class'   { Handle-WindowClass $req }
       'media'          { Handle-Media $req }
       'process_image'  { Handle-ProcessImage $req }
+      'post_click'     { Handle-PostClick $req }
       'exit'           {
         [Console]::Out.WriteLine((@{ id = $id; ok = $true; data = @{ bye = $true } } | ConvertTo-Json -Compress))
         [Console]::Out.Flush()

@@ -15,6 +15,7 @@ function mockSpawn() {
     '  if (req.op === "ping") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true } }) + "\\n");',
     '  if (req.op === "show") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { state: "restored", foreground_kept: true, hwnd: req.hwnd } }) + "\\n");',
     '  if (req.op === "media") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { action: req.action, active: { app: req.app || "QQMusic.exe", title: "Track 1", status: "Playing" }, sessions: [] } }) + "\\n");',
+    '  if (req.op === "post_click") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, hwnd: req.hwnd, x: req.x, y: req.y, button: req.button, count: req.count, target_hwnd: req.hwnd, client_x: req.x, client_y: req.y } }) + "\\n");',
     '  if (req.op === "exit") { process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { bye: true } }) + "\\n"); process.exit(0); }',
     '  process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "unknown:" + req.op }) + "\\n");',
     '});',
@@ -46,4 +47,21 @@ test('createWinWorker stays warm across NDJSON requests and shuts down cleanly',
     await worker.close();
   }
   assert.equal(worker.isAlive(), false);
+});
+
+test('postClick sends post_click with a decimal hwnd and default button/count', async () => {
+  const worker = createWinWorker({ spawn: () => mockSpawn(), platform: 'win32' });
+  try {
+    const res = await worker.postClick({ hwnd: 'w-394374', x: 75.4, y: 286.2 });
+    assert.equal(res.hwnd, '394374');
+    assert.equal(res.x, 75);
+    assert.equal(res.y, 286);
+    assert.equal(res.button, 'left');
+    assert.equal(res.count, 1);
+    const again = await worker.postClick({ hwnd: '394374', x: 10, y: 20, button: 'right', count: 2 });
+    assert.equal(again.button, 'right');
+    assert.equal(again.count, 2);
+  } finally {
+    await worker.close();
+  }
 });
