@@ -171,3 +171,115 @@ test('runActPipeline falls back to agent-desktop mouse-click --post when worker.
   assert.equal(res.steps[0].via, 'post');
   assert.ok(trace.some(line => line.startsWith('mouse-click --post --frame ') && line.endsWith(' --xy 12,18')));
 });
+
+test('inspectWindow uses warm worker.captureWindow fast path without spawning agent-desktop screenshot', async () => {
+  const calls = [];
+  const capCalls = [];
+  const ad = async args => {
+    calls.push(args[0]);
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-77', pid: 9001, app_name: 'QQMusic.exe', title: 'Song Playing', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1200, height: 800 } }];
+    }
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    captureWindow: async opts => {
+      capCalls.push(opts);
+      return {
+        ok: true,
+        base64: Buffer.from('fake-jpeg-bytes').toString('base64'),
+        mimeType: 'image/jpeg',
+        bytes: 15,
+        width: 800,
+        height: 533,
+        windowWidth: 1200,
+        windowHeight: 800,
+        quality: 48,
+        grid: true,
+        gridStep: 100,
+      };
+    },
+  };
+
+  const res = await inspectWindow({ ad, worker, strategyCache: new Map() }, { target: { app: 'QQMusic' } });
+  assert.equal(capCalls.length, 1);
+  assert.equal(capCalls[0].maxWidth, 800);
+  assert.equal(capCalls[0].quality, 48);
+  assert.equal(capCalls[0].targetKb, 45);
+  assert.ok(!calls.includes('screenshot'), 'fast path must not spawn agent-desktop screenshot');
+  assert.equal(res.image.via, 'win32_printwindow');
+  assert.equal(res.image.bytes, 15);
+  assert.equal(res.image.quality, 48);
+  assert.equal(res.image.gridStep, 100);
+});
+
+test('inspectWindow falls back to agent-desktop screenshot when worker.captureWindow reports blank_frame', async () => {
+  const calls = [];
+  const png = makePng(160, 120, [80, 90, 100]);
+  const ad = async args => {
+    calls.push(args[0]);
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-77', pid: 9001, app_name: 'QQMusic.exe', title: 'Song Playing', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 160, height: 120 } }];
+    }
+    if (args[0] === 'screenshot') return { data: png.toString('base64'), width: 160, height: 120, scale_factor: 1 };
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    captureWindow: async () => ({ ok: false, fallback: true, error: 'blank_frame' }),
+  };
+
+  const res = await inspectWindow({ ad, worker, strategyCache: new Map() }, { target: { app: 'QQMusic' }, targetKb: 25 });
+  assert.ok(calls.includes('screenshot'), 'must fall back to agent-desktop screenshot on blank_frame');
+  assert.ok(res.image?.data);
+  assert.ok(res.image.bytes > 0);
+});
+
+test('runActPipeline uses worker.captureWindow for inspect step and finalInspect with targetKb', async () => {
+  const calls = [];
+  const capCalls = [];
+  const ad = async args => {
+    calls.push(args[0]);
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-77', pid: 9001, app_name: 'QQMusic.exe', title: 'Song Playing', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1000, height: 700 } }];
+    }
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    postClick: async () => ({ ok: true, target_hwnd: '77', client_x: 50, client_y: 50 }),
+    captureWindow: async opts => {
+      capCalls.push(opts);
+      return {
+        ok: true,
+        base64: Buffer.from('compact-jpeg').toString('base64'),
+        mimeType: 'image/jpeg',
+        bytes: 12,
+        width: 800,
+        height: 560,
+        windowWidth: 1000,
+        windowHeight: 700,
+        quality: 36,
+        grid: true,
+        gridStep: 100,
+      };
+    },
+  };
+
+  const res = await runActPipeline({ ad, worker, strategyCache: new Map() }, {
+    target: { app: 'QQMusic' },
+    targetKb: 25,
+    finalInspect: true,
+    steps: [
+      { action: 'inspect' },
+      { action: 'click', x: 50, y: 50 },
+    ],
+  });
+  assert.equal(capCalls.length, 2);
+  assert.equal(capCalls[0].targetKb, 25);
+  assert.equal(capCalls[1].targetKb, 25);
+  assert.ok(!calls.includes('screenshot'));
+  assert.equal(res.image.via, 'win32_printwindow');
+  assert.equal(res.image.bytes, 12);
+});

@@ -24,6 +24,7 @@ Add-Type -Namespace Slipwing -Name WinWorkerApi -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr ChildWindowFromPointEx(System.IntPtr parent, POINT pt, uint flags);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint msg, System.IntPtr wParam, System.IntPtr lParam);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr h, System.IntPtr hdcBlt, uint nFlags);
 
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct POINT { public int X; public int Y; }
@@ -347,6 +348,173 @@ function Handle-PostClick($req) {
   }
 }
 
+
+function Render-ScaledWithGrid($srcBmp, [int]$winW, [int]$winH, [int]$targetMaxW, [bool]$drawGrid, [int]$step) {
+  $outW = $winW
+  $outH = $winH
+  if ($targetMaxW -gt 0 -and $winW -gt $targetMaxW) {
+    $outW = $targetMaxW
+    $outH = [Math]::Max(1, [int][Math]::Round($winH * ($outW / [double]$winW)))
+  }
+  $bmp = New-Object System.Drawing.Bitmap($outW, $outH)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
+  $g.DrawImage($srcBmp, 0, 0, $outW, $outH)
+
+  if ($drawGrid) {
+    if ($step -lt 20) { $step = 20 }
+    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(115, 0, 200, 255), 1)
+    $bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(195, 16, 20, 28))
+    $fgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 120, 235, 255))
+    $font = New-Object System.Drawing.Font('Consolas', 9, [System.Drawing.FontStyle]::Bold)
+    for ($wx = $step; $wx -lt $winW; $wx += $step) {
+      $px = [int][Math]::Round(($wx * $outW) / [double]$winW)
+      $g.DrawLine($pen, $px, 0, $px, $outH)
+      $label = "$wx"
+      $sz = $g.MeasureString($label, $font)
+      $g.FillRectangle($bgBrush, $px + 2, 2, $sz.Width, $sz.Height)
+      $g.DrawString($label, $font, $fgBrush, $px + 2, 2)
+    }
+    for ($wy = $step; $wy -lt $winH; $wy += $step) {
+      $py = [int][Math]::Round(($wy * $outH) / [double]$winH)
+      $g.DrawLine($pen, 0, $py, $outW, $py)
+      $label = "$wy"
+      $sz = $g.MeasureString($label, $font)
+      $g.FillRectangle($bgBrush, 2, $py + 2, $sz.Width, $sz.Height)
+      $g.DrawString($label, $font, $fgBrush, 2, $py + 2)
+    }
+    $pen.Dispose(); $bgBrush.Dispose(); $fgBrush.Dispose(); $font.Dispose()
+  }
+  $g.Dispose()
+  return @{ bmp = $bmp; width = $outW; height = $outH }
+}
+
+function Encode-BitmapBytes($bmp, [string]$format, [long]$q, $jpegCodec) {
+  $ms = New-Object System.IO.MemoryStream
+  try {
+    if ($format -eq 'jpeg' -or $format -eq 'jpg') {
+      $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+      $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $q)
+      $bmp.Save($ms, $jpegCodec, $ep)
+      $ep.Dispose()
+    } else {
+      $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    }
+    return $ms.ToArray()
+  } finally {
+    $ms.Dispose()
+  }
+}
+
+$script:JpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+
+function Handle-CaptureWindow($req) {
+  $hwnd = Parse-Hwnd $req.hwnd
+  if (-not $api::IsWindow($hwnd)) {
+    return @{ ok = $false; fallback = $true; error = 'invalid_hwnd' }
+  }
+  $rect = New-Object Slipwing.WinWorkerApi+RECT
+  if (-not $api::GetWindowRect($hwnd, [ref]$rect)) {
+    return @{ ok = $false; fallback = $true; error = 'get_window_rect_failed' }
+  }
+  $winW = [int]($rect.Right - $rect.Left)
+  $winH = [int]($rect.Bottom - $rect.Top)
+  if ($winW -le 1 -or $winH -le 1) {
+    return @{ ok = $false; fallback = $true; error = 'invalid_window_size' }
+  }
+
+  $maxW = if ($null -ne $req.maxWidth) { [int]$req.maxWidth } elseif ($null -ne $req.max_width) { [int]$req.max_width } else { 800 }
+  $grid = if ($null -ne $req.grid) { [bool]$req.grid } else { $true }
+  $gridStep = if ($null -ne $req.gridStep) { [int]$req.gridStep } elseif ($null -ne $req.grid_step) { [int]$req.grid_step } else { 100 }
+  if ($gridStep -lt 20) { $gridStep = 20 }
+  $quality = if ($null -ne $req.quality) { [int]$req.quality } else { 48 }
+  $targetKb = if ($null -ne $req.targetKb) { [int]$req.targetKb } elseif ($null -ne $req.target_kb) { [int]$req.target_kb } else { 45 }
+  $format = if ($req.format) { ([string]$req.format).ToLowerInvariant() } else { 'jpeg' }
+
+  $src = New-Object System.Drawing.Bitmap($winW, $winH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  try {
+    $gSrc = [System.Drawing.Graphics]::FromImage($src)
+    $captured = $false
+    try {
+      $hdc = $gSrc.GetHdc()
+      try {
+        # PW_RENDERFULLCONTENT = 2; retry with 0 if unsupported.
+        $captured = $api::PrintWindow($hwnd, $hdc, [uint32]2)
+        if (-not $captured) {
+          $captured = $api::PrintWindow($hwnd, $hdc, [uint32]0)
+        }
+      } finally {
+        $gSrc.ReleaseHdc($hdc)
+      }
+    } finally {
+      $gSrc.Dispose()
+    }
+
+    if (-not $captured) {
+      return @{ ok = $false; fallback = $true; error = 'print_window_failed' }
+    }
+
+    # Quick 4x4 interior pixel sanity check for GPU-protected / blank PrintWindow frames.
+    $allBlack = $true
+    for ($iy = 1; $iy -le 4 -and $allBlack; $iy++) {
+      $sy = [Math]::Min($winH - 1, [Math]::Max(0, [int][Math]::Floor($winH * ($iy / 5.0))))
+      for ($ix = 1; $ix -le 4 -and $allBlack; $ix++) {
+        $sx = [Math]::Min($winW - 1, [Math]::Max(0, [int][Math]::Floor($winW * ($ix / 5.0))))
+        $px = $src.GetPixel($sx, $sy)
+        if ($px.R -ne 0 -or $px.G -ne 0 -or $px.B -ne 0) { $allBlack = $false }
+      }
+    }
+    if ($allBlack) {
+      return @{ ok = $false; fallback = $true; error = 'blank_frame' }
+    }
+
+    $isJpeg = ($format -eq 'jpeg' -or $format -eq 'jpg')
+    $mime = if ($isJpeg) { 'image/jpeg' } else { 'image/png' }
+    $finalQ = [Math]::Max(22, [Math]::Min(100, $quality))
+    $targetBytes = if ($targetKb -gt 0) { $targetKb * 1024 } else { 0 }
+
+    $cur = Render-ScaledWithGrid $src $winW $winH $maxW $grid $gridStep
+    try {
+      $outBytes = Encode-BitmapBytes $cur.bmp $format $finalQ $script:JpegCodec
+      if ($isJpeg -and $targetBytes -gt 0 -and $outBytes.Length -gt $targetBytes) {
+        for ($try = 0; $try -lt 2 -and $outBytes.Length -gt $targetBytes -and $finalQ -gt 22; $try++) {
+          $finalQ = [Math]::Max(22, $finalQ - 12)
+          $outBytes = Encode-BitmapBytes $cur.bmp $format $finalQ $script:JpegCodec
+        }
+        if ($outBytes.Length -gt $targetBytes -and $cur.width -gt 480) {
+          $ratio = [Math]::Sqrt($targetBytes / [double]$outBytes.Length)
+          if ($ratio -lt 0.65) { $ratio = 0.65 }
+          if ($ratio -gt 0.85) { $ratio = 0.85 }
+          $newMaxW = [Math]::Max(480, [int][Math]::Round($cur.width * $ratio))
+          if ($newMaxW -lt $cur.width) {
+            $cur.bmp.Dispose()
+            $cur = Render-ScaledWithGrid $src $winW $winH $newMaxW $grid $gridStep
+            $outBytes = Encode-BitmapBytes $cur.bmp $format $finalQ $script:JpegCodec
+          }
+        }
+      }
+      return @{
+        ok = $true
+        base64 = [Convert]::ToBase64String($outBytes)
+        mimeType = $mime
+        bytes = [int]$outBytes.Length
+        width = [int]$cur.width
+        height = [int]$cur.height
+        windowWidth = [int]$winW
+        windowHeight = [int]$winH
+        quality = [int]$finalQ
+        grid = [bool]$grid
+        gridStep = [int]$gridStep
+      }
+    } finally {
+      if ($cur -and $cur.bmp) { $cur.bmp.Dispose() }
+    }
+  } finally {
+    $src.Dispose()
+  }
+}
+
 # Signal readiness
 [Console]::Out.WriteLine((@{ ready = $true; pid = $PID } | ConvertTo-Json -Compress))
 [Console]::Out.Flush()
@@ -374,6 +542,7 @@ function Handle-PostClick($req) {
       'media'          { Handle-Media $req }
       'process_image'  { Handle-ProcessImage $req }
       'post_click'     { Handle-PostClick $req }
+      'capture_window' { Handle-CaptureWindow $req }
       'exit'           {
         [Console]::Out.WriteLine((@{ id = $id; ok = $true; data = @{ bye = $true } } | ConvertTo-Json -Compress))
         [Console]::Out.Flush()

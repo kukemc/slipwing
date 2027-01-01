@@ -16,6 +16,7 @@ function mockSpawn() {
     '  if (req.op === "show") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { state: "restored", foreground_kept: true, hwnd: req.hwnd } }) + "\\n");',
     '  if (req.op === "media") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { action: req.action, active: { app: req.app || "QQMusic.exe", title: "Track 1", status: "Playing" }, sessions: [] } }) + "\\n");',
     '  if (req.op === "post_click") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, hwnd: req.hwnd, x: req.x, y: req.y, button: req.button, count: req.count, target_hwnd: req.hwnd, client_x: req.x, client_y: req.y } }) + "\\n");',
+    '  if (req.op === "capture_window") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, base64: "AAAA", mimeType: "image/jpeg", bytes: 3, width: req.maxWidth, height: 450, windowWidth: 1200, windowHeight: 675, quality: req.quality, grid: req.grid, gridStep: req.gridStep, targetKb: req.targetKb, hwnd: req.hwnd } }) + "\\n");',
     '  if (req.op === "exit") { process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { bye: true } }) + "\\n"); process.exit(0); }',
     '  process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "unknown:" + req.op }) + "\\n");',
     '});',
@@ -61,6 +62,27 @@ test('postClick sends post_click with a decimal hwnd and default button/count', 
     const again = await worker.postClick({ hwnd: '394374', x: 10, y: 20, button: 'right', count: 2 });
     assert.equal(again.button, 'right');
     assert.equal(again.count, 2);
+  } finally {
+    await worker.close();
+  }
+});
+
+test('captureWindow sends capture_window with compact defaults and custom overrides', async () => {
+  const worker = createWinWorker({ spawn: () => mockSpawn(), platform: 'win32' });
+  try {
+    const def = await worker.captureWindow({ hwnd: 'w-555' });
+    assert.equal(def.hwnd, '555');
+    assert.equal(def.width, 800);
+    assert.equal(def.quality, 48);
+    assert.equal(def.targetKb, 45);
+    assert.equal(def.grid, true);
+    assert.equal(def.gridStep, 100);
+    const custom = await worker.captureWindow({ hwnd: 'w-555', maxWidth: 640, quality: 36, targetKb: 25, grid: false, gridStep: 50 });
+    assert.equal(custom.width, 640);
+    assert.equal(custom.quality, 36);
+    assert.equal(custom.targetKb, 25);
+    assert.equal(custom.grid, false);
+    assert.equal(custom.gridStep, 50);
   } finally {
     await worker.close();
   }
