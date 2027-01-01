@@ -1,0 +1,49 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { spawn } = require('node:child_process');
+const { createWinWorker, hwndOf } = require('../lib/win-worker');
+
+/** Spawns a tiny Node NDJSON echo/mock worker using the exact same protocol as lib/win-worker.ps1. */
+function mockSpawn() {
+  const script = [
+    'const rl = require("node:readline").createInterface({ input: process.stdin });',
+    'process.stdout.write(JSON.stringify({ ready: true, pid: process.pid }) + "\\n");',
+    'rl.on("line", line => {',
+    '  const req = JSON.parse(line);',
+    '  if (req.op === "ping") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true } }) + "\\n");',
+    '  if (req.op === "show") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { state: "restored", foreground_kept: true, hwnd: req.hwnd } }) + "\\n");',
+    '  if (req.op === "media") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { action: req.action, active: { app: req.app || "QQMusic.exe", title: "Track 1", status: "Playing" }, sessions: [] } }) + "\\n");',
+    '  if (req.op === "exit") { process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { bye: true } }) + "\\n"); process.exit(0); }',
+    '  process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "unknown:" + req.op }) + "\\n");',
+    '});',
+  ].join('\n');
+  return spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
+}
+
+test('hwndOf extracts decimal handle from w-ID and raw numeric strings', () => {
+  assert.equal(hwndOf('w-12345'), '12345');
+  assert.equal(hwndOf('9876'), '9876');
+  assert.throws(() => hwndOf('bad-id'), /Not a window id/);
+});
+
+test('createWinWorker stays warm across NDJSON requests and shuts down cleanly', async () => {
+  const worker = createWinWorker({ spawn: () => mockSpawn(), platform: 'win32' });
+  try {
+    const [p, s, m] = await Promise.all([
+      worker.ping(),
+      worker.show('w-4242'),
+      worker.media({ action: 'status', app: 'QQMusic' }),
+    ]);
+    assert.equal(worker.isAlive(), true);
+    assert.equal(p.pong, true);
+    assert.equal(s.state, 'restored');
+    assert.equal(s.hwnd, '4242');
+    assert.equal(m.active.title, 'Track 1');
+    await assert.rejects(() => worker.call('nope'), /unknown:nope/);
+  } finally {
+    await worker.close();
+  }
+  assert.equal(worker.isAlive(), false);
+});

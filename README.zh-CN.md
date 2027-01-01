@@ -127,6 +127,30 @@ npm install -g slipwing --allow-scripts=slipwing
 - 动作、后台任务，以及等某个窗口、某行字、某条通知或某个文件出现再接着做的“盯着”。
 - 什么 agent 都能用：能跑命令的从 `slipwing skill` 读用法，不能跑命令的接 MCP 服务。
 
+### 面向 Agent 的极速智能桌面模式（`inspect` / `act` / `media` / HTTP MCP）
+
+专为将任意非固定桌面操作压缩到 **1～2 轮调用** 而设计，零多余外部依赖：
+
+- **智能窗口解析与策略自动分流（`lib/smart-window.js`）**：优先按 `windowId`、`pid`、进程/应用名匹配窗口（不再受 QQ 音乐歌名标题变化影响），并自动识别与缓存窗口内核策略（`self-drawn` 自绘窗口如 `TXGuiFoundation`、`electron` 如 `Chrome_WidgetWin_1`、标准 `uia`），彻底消除无效试错。
+- **一眼定位视觉检查（`desktop_inspect` / `slipwing inspect`）**：自动将最小化窗口静默还原到底层，自绘窗口直接跳过慢 UIA 树扫描，随 MCP 结果内联返回压缩截图（Windows 下支持 JPEG，Linux/回退纯 JS PNG）与可选**窗口像素坐标网格刻度**和 OCR。
+- **单次复合动作流水线（`desktop_act` / `slipwing act`）**：一次调用串起 `inspect`、`click`（UIA / OCR / `--post --frame`）、`type`（UIA / `--post` / Electron 自动保存前台 → 瞬时输入 → 立即还原前台）、`press`、`wait`（`ms` / `titleContains` / `ocrContains` / `pixelChange`）、`verify`（标题 / OCR / 像素区域 / SMTC 媒体状态）以及可选终态内联截图。
+- **常驻 Win32 Worker 与 10ms SMTC 媒体工具（`desktop_media` / `slipwing media`）**：MCP 模式下常驻单个 PowerShell/Win32/System.Drawing/SMTC NDJSON 进程，消灭 500ms～1.4s 冷启动，静默还原最小化窗口降至 ~10～20ms，并直接提供 Windows SMTC 媒体状态查询与播控（`status` / `play` / `pause` / `toggle` / `next` / `prev`）。
+- **远程可连的 Streamable HTTP MCP（`slipwing mcp --http`）**：基于 Node 内置 `http` 模块提供 `POST /mcp` 与 `GET /health`，跨请求保持常驻 Worker 与窗口策略缓存；绑定非回环地址时强制要求 Bearer Token 鉴权（`--token` 或 `SLIPWING_MCP_TOKEN`）。
+
+```bash
+# 一眼定位截图（带窗口坐标网格与 OCR）
+slipwing inspect --app QQMusic --grid --ocr
+
+# 单次复合动作流水线
+slipwing act --app QQMusic --steps '[{"action":"click","x":120,"y":640},{"action":"verify","media":{"status":"Playing"}}]' --final-inspect
+
+# 10ms Windows SMTC 媒体播控
+slipwing media --action toggle --app QQMusic
+
+# 启动 Streamable HTTP MCP 服务（绑定非本机地址时必须设置 --token）
+slipwing mcp --http --host 127.0.0.1 --port 3388 --token YOUR_SECRET
+```
+
 ## 致谢
 
 Slipwing 能做出来，是因为 Vercel Labs 把 agent-desktop 和 agent-browser 开源了。感谢两个项目的维护者和贡献者。适合上游的修复会以 PR 的形式提回去：[agent-desktop](https://github.com/vercel-labs/agent-desktop/pulls?q=author%3Anarmi924)、[agent-browser](https://github.com/vercel-labs/agent-browser/pulls?q=author%3Anarmi924)。也感谢 [LINUX DO](https://linux.do/) 社区。

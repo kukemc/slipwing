@@ -35,6 +35,9 @@ const { versionReport, bundle } = require('../lib/bundle-version');
 const doctor = require('../lib/doctor');
 const { errorCode } = require('../lib/error-code');
 const wsl = require('../lib/wsl');
+const { createWinWorker } = require('../lib/win-worker');
+const { createBehind } = require('../lib/window-behind');
+const { inspectWindow, runActPipeline, runMedia } = require('../lib/desktop-act');
 
 /**
  * The background browser's own session. No guide tells anyone to attach this name to the user's Chrome, and an
@@ -82,6 +85,10 @@ const usage = [
   'slipwing setup [AGENT...] [--list] [--remove] [--force]   (connects Slipwing to claude-code, codex and antigravity through their skill folders and to cursor, claude-desktop and windsurf through their MCP settings; without a name, every one found on this computer. A settings file is copied first; --remove takes out only what setup put in)',
   'slipwing mcp   (serves run, routines, preferences, jobs and watches as MCP tools over stdio, for any MCP client)',
   'slipwing read --url URL   (the text of a web page: a plain request and a background browser run together and the first full answer is returned)',
+  'slipwing inspect (--window ID | --pid PID | --app NAME | --title TEXT) [--mode auto|visual|uia|both] [--grid] [--grid-step N] [--ocr] [--max-width N] [--format jpeg|png] [--re-minimize]',
+  'slipwing act (--window ID | --pid PID | --app NAME | --title TEXT) (--steps JSON | --steps-file FILE.json) [--final-inspect] [--grid] [--re-minimize]',
+  'slipwing media [--action status|play|pause|toggle|next|prev] [--app NAME]   (fast Windows SMTC media query & playback control)',
+  'slipwing mcp [--http [--host 127.0.0.1] [--port 3388] [--token SECRET]]   (stdio MCP by default; --http starts Streamable HTTP MCP with persistent warm worker)',
   'slipwing space [--login URL | --close]   (the agent\'s own browser profile: --login shows its window so the user signs in once; later runs with --space keep that sign-in in the background)',
 ].join('\n');
 
@@ -323,7 +330,26 @@ async function main() {
   if (major < 22 || (major === 22 && minor < 13)) throw new Error('The workflow commands require Node.js 22.13 or later. slipwing doctor lists what else needs attention.');
   const command = args.shift();
   if (!Object.hasOwn(COMMAND_OPTIONS, command)) throw invalid(usage);
-  if (command === 'mcp') { await mcp.serve({ workflowPath: __filename }); return; }
+  if (command === 'mcp') {
+    const { values: mcpValues } = parseArgs({ args, options: parseOptions('mcp'), allowPositionals: false });
+    if (mcpValues.http) {
+      const server = await mcp.serveHttpMode({
+        workflowPath: __filename,
+        host: mcpValues.host ?? '127.0.0.1',
+        port: mcpValues.port ? Number(mcpValues.port) : 3388,
+        token: mcpValues.token,
+      });
+      console.log(JSON.stringify({ ok: true, data: { transport: 'http', url: server.url, health: server.healthUrl } }));
+      await new Promise(resolve => {
+        const stop = () => server.close().finally(resolve);
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
+      return;
+    }
+    await mcp.serve({ workflowPath: __filename });
+    return;
+  }
   const names = COMMAND_OPTIONS[command];
   const { values, positionals } = parseArgs({ args: joinCoordinates(args), options: parseOptions(command), allowPositionals: POSITIONAL_COMMANDS.includes(command) });
   if (names.includes('session') && !['run', 'routine'].includes(command) && !values.page && !values.session) values.session = process.env.AGENT_BROWSER_SESSION;
@@ -344,6 +370,9 @@ async function main() {
     setup: () => agentSetup.setup(positionals, { remove: Boolean(values.remove), list: Boolean(values.list), force: Boolean(values.force) }),
     space: () => space(browserBinary(), values),
     read: () => readPage(browserBinary(), values.url ?? ''),
+    inspect: () => runSmartCli('inspect', values),
+    act: () => runSmartCli('act', values),
+    media: () => runSmartCli('media', values),
   };
   const data = await (own[command] ?? (() => perform(command, values)))();
   if (process.env.AGENT_DESKTOP_RECORD) recordStep(process.env.AGENT_DESKTOP_RECORD, command, values);
@@ -367,6 +396,63 @@ async function doctorCommand(args) {
 
 function nativeBinary() {
   return process.env.AGENT_DESKTOP_BIN ?? join(__dirname, 'agent-desktop-win32-' + process.arch + '.exe');
+}
+
+async function runSmartCli(kind, values) {
+  const db = nativeBinary();
+  const ad = async args => run(db, args, undefined, undefined, foregroundInterruption);
+  const worker = process.platform === 'win32' ? createWinWorker() : null;
+  const behind = createBehind({ worker });
+  const deps = { ad, worker, behind, strategyCache: new Map() };
+  const target = (values.window || values.pid || values.app || values.title) ? {
+    ...(values.window ? { windowId: values.window } : {}),
+    ...(values.pid ? { pid: Number(values.pid) } : {}),
+    ...(values.app ? { app: values.app } : {}),
+    ...(values.title ? { title: values.title } : {}),
+  } : undefined;
+  try {
+    if (kind === 'media') {
+      return await runMedia(deps, { action: values.action ?? 'status', app: values.app });
+    }
+    if (kind === 'inspect') {
+      return await inspectWindow(deps, {
+        target,
+        mode: values.mode ?? 'auto',
+        ocr: Boolean(values.ocr),
+        grid: values.grid !== undefined ? Boolean(values.grid) : true,
+        gridStep: values['grid-step'] ? Number(values['grid-step']) : 100,
+        maxWidth: values['max-width'] ? Number(values['max-width']) : 1280,
+        format: values.format ?? 'jpeg',
+        quality: values.quality ? Number(values.quality) : 75,
+        maxDepth: values['max-depth'] ? Number(values['max-depth']) : undefined,
+        restoreMinimized: values['restore-minimized'] !== undefined ? Boolean(values['restore-minimized']) : true,
+        reMinimize: Boolean(values['re-minimize']),
+        strategy: values.strategy,
+      });
+    }
+    if (kind === 'act') {
+      let steps;
+      if (values['steps-file']) steps = JSON.parse(readText(values['steps-file'], '--steps-file'));
+      else if (values.steps) steps = JSON.parse(values.steps);
+      else throw invalid('act requires --steps JSON or --steps-file FILE.json.');
+      return await runActPipeline(deps, {
+        target,
+        steps,
+        restoreMinimized: values['restore-minimized'] !== undefined ? Boolean(values['restore-minimized']) : true,
+        reMinimize: Boolean(values['re-minimize']),
+        allowBriefFocus: values['allow-brief-focus'] !== undefined ? Boolean(values['allow-brief-focus']) : true,
+        strategy: values.strategy,
+        finalInspect: Boolean(values['final-inspect']),
+        grid: values.grid !== undefined ? Boolean(values.grid) : true,
+        gridStep: values['grid-step'] ? Number(values['grid-step']) : 100,
+        maxWidth: values['max-width'] ? Number(values['max-width']) : 1280,
+        format: values.format ?? 'jpeg',
+        quality: values.quality ? Number(values.quality) : 75,
+      });
+    }
+  } finally {
+    if (worker) await worker.close();
+  }
 }
 
 async function replay({ file, window, speed = '1' }) {

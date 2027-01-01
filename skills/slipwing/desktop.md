@@ -103,3 +103,17 @@ slipwing desktop --headed type --window-id w-1234 "Build 1482 received"
 slipwing desktop skills get desktop
 slipwing desktop skills get platform
 ```
+## Fast smart desktop commands (`inspect`, `act`, `media`, HTTP MCP)
+
+When you want to finish an arbitrary desktop task in 1–2 calls without slow UIA trial-and-error:
+
+```bash
+slipwing inspect --app QQMusic --grid --ocr
+slipwing act --app QQMusic --steps '[{"action":"click","x":120,"y":640},{"action":"verify","media":{"status":"Playing"}}]' --final-inspect
+slipwing media --action status --app QQMusic
+slipwing mcp --http --host 127.0.0.1 --port 3388 --token SECRET
+```
+
+- Prefer `--pid` or `--app` over `--title` when apps rewrite their window title (for example, media players).
+- `inspect` and `act` automatically classify windows (`self-drawn`, `electron`, `uia`), silently restore minimized windows behind the foreground, and return inline compressed screenshots with an optional coordinate grid over MCP (`desktop_inspect`, `desktop_act`, `desktop_media`).
+- Use `media` (`desktop_media`) for ~10 ms Windows SMTC playback status and play/pause/toggle/next/prev instead of OCR.
