@@ -16,6 +16,7 @@ function mockSpawn() {
     '  if (req.op === "show") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { state: "restored", foreground_kept: true, hwnd: req.hwnd } }) + "\\n");',
     '  if (req.op === "media") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { action: req.action, active: { app: req.app || "QQMusic.exe", title: "Track 1", status: "Playing" }, sessions: [] } }) + "\\n");',
     '  if (req.op === "post_click") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, hwnd: req.hwnd, x: req.x, y: req.y, button: req.button, count: req.count, target_hwnd: req.hwnd, client_x: req.x, client_y: req.y } }) + "\\n");',
+    '  if (req.op === "msaa_tree") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, count: 1, elapsed_ms: 8, truncated: false, hwnd: req.hwnd, maxNodes: req.maxNodes, maxDepth: req.maxDepth, timeoutMs: req.timeoutMs, query: req.query, controls: [{ name: "我喜欢", role: "button", x: 100, y: 620, width: 28, height: 28, cx: 114, cy: 634 }] } }) + "\\n");',
     '  if (req.op === "capture_window") return process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { ok: true, base64: "AAAA", mimeType: "image/jpeg", bytes: 3, width: req.maxWidth, height: 450, windowWidth: 1200, windowHeight: 675, quality: req.quality, grid: req.grid, gridStep: req.gridStep, targetKb: req.targetKb, waitSettled: req.waitSettled, settleTimeoutMs: req.settleTimeoutMs, settlePollMs: req.settlePollMs, settleThreshold: req.settleThreshold, settleMinWaitMs: req.settleMinWaitMs, ...(req.waitSettled ? { settled: true, settle_ms: 480, frames_checked: 4 } : {}), hwnd: req.hwnd } }) + "\\n");',
     '  if (req.op === "exit") { process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { bye: true } }) + "\\n"); process.exit(0); }',
     '  process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: "unknown:" + req.op }) + "\\n");',
@@ -111,6 +112,27 @@ test('captureWindow defaults waitSettled to false and forwards settle options wh
     assert.equal(settled.settled, true);
     assert.equal(settled.settle_ms, 480);
     assert.equal(settled.frames_checked, 4);
+  } finally {
+    await worker.close();
+  }
+});
+
+test('msaaTree sends msaa_tree with defaults and custom query/budget options', async () => {
+  const worker = createWinWorker({ spawn: () => mockSpawn(), platform: 'win32' });
+  try {
+    const def = await worker.msaaTree({ hwnd: 'w-777' });
+    assert.equal(def.hwnd, '777');
+    assert.equal(def.maxNodes, 120);
+    assert.equal(def.maxDepth, 10);
+    assert.equal(def.timeoutMs, 400);
+    assert.equal(def.query, '');
+    assert.equal(def.controls[0].name, '我喜欢');
+
+    const filtered = await worker.msaaTree({ hwnd: '777', query: '我喜欢', maxNodes: 60, maxDepth: 8, timeoutMs: 350 });
+    assert.equal(filtered.query, '我喜欢');
+    assert.equal(filtered.maxNodes, 60);
+    assert.equal(filtered.maxDepth, 8);
+    assert.equal(filtered.timeoutMs, 350);
   } finally {
     await worker.close();
   }

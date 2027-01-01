@@ -79,6 +79,14 @@ slipwing desktop snapshot --window-id w-1234 -i --compact --since s8f3k2p9
   confirmed, `not_delivered` was not sent. Retry directly only when `disposition.retry` is `safe`.
 - An action that should produce a file: add `--expect-file PATH` and read `data.receipt.verified`.
 
+## Windows MSAA on self-drawn apps
+
+Self-drawn apps like QQ Music (`TXGuiFoundation` / `GF.dll`) often expose almost nothing over Windows UIA, while still exposing full control names and bounding boxes over Windows MSAA (`oleacc.dll` / `IAccessible`).
+
+- `desktop_inspect` automatically scans MSAA on self-drawn windows (or when UIA returns a drawn/empty tree) and attaches `msaa_controls` (`[{ name, role, cx, cy, bounds }]`) alongside the coordinate-grid image.
+- `desktop_act` `{ action: "click", name: "..." }` (with optional `role` and `nth`) resolves matching MSAA controls on self-drawn windows and clicks their center via `win32_post` (`via: "msaa_post"`), falling back to UIA when appropriate.
+- For offscreen web or canvas areas not exposed by MSAA, use `{ action: "click", x, y }` from the `desktop_inspect` grid.
+
 ## Windows without controls (self-drawn apps, canvases, remote desktops, images)
 
 Write a `run` script with names as usual: a name no control has is looked for in the window's picture. A window whose

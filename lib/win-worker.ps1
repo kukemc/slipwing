@@ -146,6 +146,252 @@ public static double InteriorEdgeDensity(byte[] rgb, int width, int height, int 
 
 $api = [Slipwing.WinWorkerApi]
 [Slipwing.WinWorkerApi]::EnableDpiAwareness()
+
+Add-Type -AssemblyName Accessibility
+Add-Type -Namespace Slipwing -Name MsaaApi -ReferencedAssemblies 'Accessibility' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("oleacc.dll")]
+public static extern int AccessibleObjectFromWindow(
+  System.IntPtr hwnd,
+  uint dwId,
+  ref System.Guid riid,
+  [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Interface)] out object ppvObject
+);
+
+[System.Runtime.InteropServices.DllImport("oleacc.dll")]
+public static extern int AccessibleChildren(
+  Accessibility.IAccessible paccContainer,
+  int iChildStart,
+  int cChildren,
+  [System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPArray, SizeParamIndex = 2)] object[] rgvarChildren,
+  out int pcObtained
+);
+
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindow(System.IntPtr h);
+
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsIconic(System.IntPtr h);
+
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool GetWindowRect(System.IntPtr h, out RECT rect);
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+public class MsaaControl {
+  public string name;
+  public string role;
+  public int x;
+  public int y;
+  public int width;
+  public int height;
+  public int cx;
+  public int cy;
+}
+
+public class MsaaTreeResult {
+  public System.Collections.Generic.List<MsaaControl> controls = new System.Collections.Generic.List<MsaaControl>();
+  public int elapsed_ms;
+  public bool truncated;
+}
+
+static string RoleName(int role) {
+  switch (role) {
+    case 9: return "window";
+    case 10: return "client";
+    case 12: return "menu_item";
+    case 16: return "pane";
+    case 20: return "grouping";
+    case 22: return "toolbar";
+    case 30: return "link";
+    case 33: return "list";
+    case 34: return "list_item";
+    case 35: return "tree";
+    case 36: return "tree_item";
+    case 40: return "graphic";
+    case 41: return "text";
+    case 42: return "edit";
+    case 43: return "button";
+    case 44: return "checkbox";
+    case 45: return "radio";
+    case 46: return "combobox";
+    case 51: return "slider";
+    case 60: return "tab";
+    default: return "role_" + role;
+  }
+}
+
+static void TryCollect(
+  Accessibility.IAccessible acc,
+  object childId,
+  RECT winRect,
+  int winW,
+  int winH,
+  string query,
+  int maxNodes,
+  System.Collections.Generic.Dictionary<string, bool> seen,
+  MsaaTreeResult result
+) {
+  if (result.controls.Count >= maxNodes) {
+    result.truncated = true;
+    return;
+  }
+  string name = null;
+  try { name = acc.get_accName(childId); } catch (System.Exception) { return; }
+  if (string.IsNullOrEmpty(name)) return;
+  name = name.Trim();
+  if (name.Length == 0) return;
+
+  if (!string.IsNullOrEmpty(query) && name.IndexOf(query, System.StringComparison.OrdinalIgnoreCase) < 0) {
+    return;
+  }
+
+  try {
+    object stObj = acc.get_accState(childId);
+    if (stObj != null) {
+      int st = System.Convert.ToInt32(stObj);
+      // STATE_SYSTEM_INVISIBLE = 0x8000
+      if ((st & 0x8000) != 0) return;
+    }
+  } catch (System.Exception) {}
+
+  int sx = 0, sy = 0, sw = 0, sh = 0;
+  try {
+    acc.accLocation(out sx, out sy, out sw, out sh, childId);
+  } catch (System.Exception) { return; }
+  if (sw <= 0 || sh <= 0) return;
+
+  int rx = sx - winRect.Left;
+  int ry = sy - winRect.Top;
+  int cx = rx + (sw / 2);
+  int cy = ry + (sh / 2);
+  if (cx < 0 || cy < 0 || cx > winW || cy > winH) return;
+
+  int roleInt = 0;
+  try {
+    object rObj = acc.get_accRole(childId);
+    if (rObj != null) roleInt = System.Convert.ToInt32(rObj);
+  } catch (System.Exception) {}
+  string role = RoleName(roleInt);
+
+  string dedupKey = name + "|" + role + "|" + cx + "|" + cy;
+  if (seen.ContainsKey(dedupKey)) return;
+  seen[dedupKey] = true;
+
+  MsaaControl ctrl = new MsaaControl();
+  ctrl.name = name;
+  ctrl.role = role;
+  ctrl.x = rx;
+  ctrl.y = ry;
+  ctrl.width = sw;
+  ctrl.height = sh;
+  ctrl.cx = cx;
+  ctrl.cy = cy;
+  result.controls.Add(ctrl);
+}
+
+static void Walk(
+  Accessibility.IAccessible acc,
+  int depth,
+  int maxDepth,
+  int maxNodes,
+  int timeoutMs,
+  RECT winRect,
+  int winW,
+  int winH,
+  string query,
+  System.Diagnostics.Stopwatch sw,
+  System.Collections.Generic.Dictionary<string, bool> seen,
+  ref int visited,
+  MsaaTreeResult result
+) {
+  if (acc == null) return;
+  if (result.controls.Count >= maxNodes || sw.ElapsedMilliseconds >= timeoutMs || visited >= 4000) {
+    result.truncated = true;
+    return;
+  }
+  visited++;
+
+  TryCollect(acc, 0, winRect, winW, winH, query, maxNodes, seen, result);
+  if (result.controls.Count >= maxNodes || depth >= maxDepth || sw.ElapsedMilliseconds >= timeoutMs) {
+    if (result.controls.Count >= maxNodes || sw.ElapsedMilliseconds >= timeoutMs) result.truncated = true;
+    return;
+  }
+
+  int childCount = 0;
+  try { childCount = acc.accChildCount; } catch (System.Exception) { return; }
+  if (childCount <= 0) return;
+  if (childCount > 500) {
+    childCount = 500;
+    result.truncated = true;
+  }
+
+  object[] children = new object[childCount];
+  int obtained = 0;
+  int hr = AccessibleChildren(acc, 0, childCount, children, out obtained);
+  if ((hr != 0 && hr != 1) || obtained <= 0) return;
+
+  for (int i = 0; i < obtained; i++) {
+    if (result.controls.Count >= maxNodes || sw.ElapsedMilliseconds >= timeoutMs || visited >= 4000) {
+      result.truncated = true;
+      return;
+    }
+    object child = children[i];
+    if (child == null) continue;
+    Accessibility.IAccessible childAcc = child as Accessibility.IAccessible;
+    if (childAcc != null) {
+      Walk(childAcc, depth + 1, maxDepth, maxNodes, timeoutMs, winRect, winW, winH, query, sw, seen, ref visited, result);
+    } else if (child is int) {
+      visited++;
+      TryCollect(acc, child, winRect, winW, winH, query, maxNodes, seen, result);
+    }
+  }
+}
+
+public static MsaaTreeResult Scan(long hwndValue, int maxNodes, int maxDepth, int timeoutMs, string query) {
+  System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+  MsaaTreeResult result = new MsaaTreeResult();
+  System.IntPtr hwnd = new System.IntPtr(hwndValue);
+  if (!IsWindow(hwnd)) throw new System.InvalidOperationException("Window handle is not valid.");
+  if (IsIconic(hwnd)) throw new System.InvalidOperationException("Window is minimized.");
+
+  RECT rect;
+  if (!GetWindowRect(hwnd, out rect)) throw new System.InvalidOperationException("GetWindowRect failed.");
+  int winW = rect.Right - rect.Left;
+  int winH = rect.Bottom - rect.Top;
+  if (winW <= 0 || winH <= 0) {
+    result.elapsed_ms = (int)sw.ElapsedMilliseconds;
+    return result;
+  }
+
+  if (maxNodes < 1) maxNodes = 120;
+  if (maxDepth < 1) maxDepth = 10;
+  if (timeoutMs < 50) timeoutMs = 400;
+
+  System.Guid iid = new System.Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+  object obj = null;
+  int hr = AccessibleObjectFromWindow(hwnd, 0xFFFFFFFCu, ref iid, out obj);
+  if (hr != 0 || obj == null) {
+    result.elapsed_ms = (int)sw.ElapsedMilliseconds;
+    return result;
+  }
+  Accessibility.IAccessible root = obj as Accessibility.IAccessible;
+  if (root == null) {
+    result.elapsed_ms = (int)sw.ElapsedMilliseconds;
+    return result;
+  }
+
+  System.Collections.Generic.Dictionary<string, bool> seen = new System.Collections.Generic.Dictionary<string, bool>();
+  int visited = 0;
+  Walk(root, 0, maxDepth, maxNodes, timeoutMs, rect, winW, winH, query ?? "", sw, seen, ref visited, result);
+  sw.Stop();
+  result.elapsed_ms = (int)sw.ElapsedMilliseconds;
+  return result;
+}
+'@
+
+$msaa = [Slipwing.MsaaApi]
+
 $script:SmtcLoaded = $false
 
 function Ensure-Smtc {
@@ -665,6 +911,35 @@ function Handle-CaptureWindow($req) {
   }
 }
 
+function Handle-MsaaTree($req) {
+  $hwndVal = [long]$req.hwnd
+  $maxNodes = if ($req.maxNodes) { [int]$req.maxNodes } else { 120 }
+  $maxDepth = if ($req.maxDepth) { [int]$req.maxDepth } else { 10 }
+  $timeoutMs = if ($req.timeoutMs) { [int]$req.timeoutMs } else { 400 }
+  $query = if ($null -ne $req.query) { [string]$req.query } else { '' }
+  $scan = $msaa::Scan($hwndVal, $maxNodes, $maxDepth, $timeoutMs, $query)
+  $items = @()
+  foreach ($c in $scan.controls) {
+    $items += @{
+      name   = [string]$c.name
+      role   = [string]$c.role
+      x      = [int]$c.x
+      y      = [int]$c.y
+      width  = [int]$c.width
+      height = [int]$c.height
+      cx     = [int]$c.cx
+      cy     = [int]$c.cy
+    }
+  }
+  return @{
+    ok         = $true
+    count      = [int]$items.Count
+    elapsed_ms = [int]$scan.elapsed_ms
+    truncated  = [bool]$scan.truncated
+    controls   = @($items)
+  }
+}
+
 # Signal readiness
 [Console]::Out.WriteLine((@{ ready = $true; pid = $PID } | ConvertTo-Json -Compress))
 [Console]::Out.Flush()
@@ -693,6 +968,7 @@ function Handle-CaptureWindow($req) {
       'process_image'  { Handle-ProcessImage $req }
       'post_click'     { Handle-PostClick $req }
       'capture_window' { Handle-CaptureWindow $req }
+      'msaa_tree'      { Handle-MsaaTree $req }
       'exit'           {
         [Console]::Out.WriteLine((@{ id = $id; ok = $true; data = @{ bye = $true } } | ConvertTo-Json -Compress))
         [Console]::Out.Flush()

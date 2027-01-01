@@ -350,3 +350,99 @@ test('desktop_inspect and desktop_act forward waitSettled and expose settled/set
     await dispatcher.close();
   }
 });
+
+test('inspectWindow attaches msaa_controls on self-drawn windows without calling UIA', async () => {
+  const msaaCalls = [];
+  const ad = async args => {
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-91', pid: 9100, app_name: 'QQMusic.exe', title: 'QQ音乐', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1000, height: 700 } }];
+    }
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    captureWindow: async () => ({
+      ok: true,
+      base64: Buffer.from('jpeg').toString('base64'),
+      mimeType: 'image/jpeg',
+      bytes: 4,
+      width: 800,
+      height: 560,
+      windowWidth: 1000,
+      windowHeight: 700,
+      quality: 48,
+      grid: true,
+      gridStep: 100,
+    }),
+    msaaTree: async opts => {
+      msaaCalls.push(opts);
+      return {
+        ok: true,
+        count: 2,
+        elapsed_ms: 11,
+        truncated: false,
+        controls: [
+          { name: '我喜欢', role: 'button', x: 100, y: 620, width: 28, height: 28, cx: 114, cy: 634 },
+          { name: '列表循环', role: 'button', x: 520, y: 620, width: 24, height: 24, cx: 532, cy: 632 },
+        ],
+      };
+    },
+  };
+
+  const res = await inspectWindow({ ad, worker, strategyCache: new Map() }, { target: { app: 'QQMusic' } });
+  assert.equal(msaaCalls.length, 1);
+  assert.equal(msaaCalls[0].hwnd, 'w-91');
+  assert.equal(res.msaa_controls.length, 2);
+  assert.deepEqual(res.msaa_controls[0], {
+    name: '我喜欢',
+    role: 'button',
+    cx: 114,
+    cy: 634,
+    bounds: { x: 100, y: 620, width: 28, height: 28 },
+  });
+  assert.equal(res.msaa_meta.elapsed_ms, 11);
+});
+
+test('runActPipeline clicks by name via MSAA + win32_post on self-drawn windows', async () => {
+  const posted = [];
+  const msaaCalls = [];
+  const ad = async args => {
+    if (args[0] === 'list-windows') {
+      return [{ id: 'w-92', pid: 9200, app_name: 'QQMusic.exe', title: 'QQ音乐', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1000, height: 700 } }];
+    }
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    getWindowClass: async () => ({ class_name: 'TXGuiFoundation' }),
+    msaaTree: async opts => {
+      msaaCalls.push(opts);
+      return {
+        ok: true,
+        count: 2,
+        elapsed_ms: 9,
+        truncated: false,
+        controls: [
+          { name: '我喜欢的音乐', role: 'button', x: 40, y: 200, width: 90, height: 24, cx: 85, cy: 212 },
+          { name: '我喜欢', role: 'button', x: 100, y: 620, width: 28, height: 28, cx: 114, cy: 634 },
+        ],
+      };
+    },
+    postClick: async opts => {
+      posted.push(opts);
+      return { ok: true, target_hwnd: '92', client_x: opts.x, client_y: opts.y };
+    },
+  };
+
+  const res = await runActPipeline({ ad, worker, strategyCache: new Map() }, {
+    target: { app: 'QQMusic' },
+    steps: [{ action: 'click', name: '我喜欢' }],
+  });
+  assert.equal(msaaCalls.length, 1);
+  assert.equal(msaaCalls[0].query, '我喜欢');
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].x, 114);
+  assert.equal(posted[0].y, 634);
+  assert.equal(res.steps[0].via, 'msaa_post');
+  assert.equal(res.steps[0].matched, '我喜欢');
+  assert.deepEqual(res.steps[0].coords, { x: 114, y: 634 });
+});
