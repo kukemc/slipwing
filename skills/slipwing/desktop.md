@@ -1,5 +1,33 @@
 # Desktop apps: single commands and windows without controls
 
+## Fast desktop path: look with the grid, click by coordinates
+
+For a one-off desktop task (open a page in an app, click a button, play a song, type into a window), do not start
+with a `run` script, UIA control names, or OCR. Use the fast path, normally in 1-2 calls:
+
+1. **See the window first** with `slipwing inspect --app NAME --grid` (MCP: `desktop_inspect`). It returns a fast
+   ~160 ms compact (~36 KB) picture with a window-pixel coordinate grid, and silently restores a minimized window
+   behind the foreground. Prefer `--app` or `--pid` over `--title` when the app rewrites its title.
+2. **Act** with `slipwing act --app NAME --steps JSON --final-inspect` (MCP: `desktop_act`), the primary tool for
+   all interactive clicks, typing, navigation and verification (1-5 ms background clicks). On self-drawn apps
+   (QQ Music, DirectUI, Electron, Chinese UIs) read the exact `(x, y)` from the grid and click
+   `{"action":"click","x":X,"y":Y}`. Do not try OCR text clicks or UIA name clicks first there: Chinese OCR is often
+   wrong, and a coordinate click sent to an older name-based command fails asking for a control name.
+3. **Network-loaded pages** (playlists, search results, recommendations) show a grey skeleton first. Add
+   `--wait-settled` / `wait_settled: true` together with `--final-inspect` / `final_inspect: true`, so the picture
+   that comes back is the loaded page and you never read coordinates off a skeleton.
+4. **Media**: check and control playback with `slipwing media --action status|play|pause|toggle|next|prev --app NAME`
+   (MCP: `desktop_media`, ~15 ms warm) before touching the UI. When the user asked for a specific song, confirm
+   `active.title`; `status: "Playing"` alone only proves something is playing. In `act`, verify with
+   `{"action":"verify","media":{"status":"Playing","titleContains":"SONG"}}`.
+5. **Check the result of each click on self-drawn apps.** A song title can appear twice, a single click on a song
+   row may only select it, and small icons beside a row can open another page (for example a song/video page) and
+   pause playback. To start one song in a list, click its cover or the row itself, then confirm the title.
+6. `slipwing run` / `workflow_run` is for reusable scripted routines and browser automation, not for one-off
+   desktop clicks, where `inspect` + `act` are far faster and take pixel coordinates directly.
+
+HTTP MCP for a resident server: `slipwing mcp --http --host 127.0.0.1 --port 3388 --token SECRET`.
+
 `desktop.*` in a script covers most work. This file is for what scripts do not.
 
 ## Opening an app
@@ -103,17 +131,3 @@ slipwing desktop --headed type --window-id w-1234 "Build 1482 received"
 slipwing desktop skills get desktop
 slipwing desktop skills get platform
 ```
-## Fast smart desktop commands (`inspect`, `act`, `media`, HTTP MCP)
-
-When you want to finish an arbitrary desktop task in 1–2 calls without slow UIA trial-and-error:
-
-```bash
-slipwing inspect --app QQMusic --grid --ocr
-slipwing act --app QQMusic --steps '[{"action":"click","x":120,"y":640},{"action":"verify","media":{"status":"Playing"}}]' --final-inspect
-slipwing media --action status --app QQMusic
-slipwing mcp --http --host 127.0.0.1 --port 3388 --token SECRET
-```
-
-- Prefer `--pid` or `--app` over `--title` when apps rewrite their window title (for example, media players).
-- `inspect` and `act` automatically classify windows (`self-drawn`, `electron`, `uia`), silently restore minimized windows behind the foreground, and return inline compressed screenshots with an optional coordinate grid over MCP (`desktop_inspect`, `desktop_act`, `desktop_media`).
-- Use `media` (`desktop_media`) for ~10 ms Windows SMTC playback status and play/pause/toggle/next/prev instead of OCR.

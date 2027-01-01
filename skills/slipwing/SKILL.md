@@ -22,7 +22,36 @@ For a task of several steps on a site or app the user works with often, run
 description fits: `routine run NAME --args-file ARGS.json`, with no reading and no script (`routines.md`). Skip this
 for a quick look, a single read or a one-off.
 
+## 0b. Fast desktop path: look with the grid, click by coordinates
+
+For a one-off desktop task (open a page in an app, click a button, play a song, type into a window), do not start
+with a `run` script, UIA control names, or OCR. Use the fast path, normally in 1-2 calls:
+
+1. **See the window first** with `slipwing inspect --app NAME --grid` (MCP: `desktop_inspect`). It returns a fast
+   ~160 ms compact (~36 KB) picture with a window-pixel coordinate grid, and silently restores a minimized window
+   behind the foreground. Prefer `--app` or `--pid` over `--title` when the app rewrites its title.
+2. **Act** with `slipwing act --app NAME --steps JSON --final-inspect` (MCP: `desktop_act`), the primary tool for
+   all interactive clicks, typing, navigation and verification (1-5 ms background clicks). On self-drawn apps
+   (QQ Music, DirectUI, Electron, Chinese UIs) read the exact `(x, y)` from the grid and click
+   `{"action":"click","x":X,"y":Y}`. Do not try OCR text clicks or UIA name clicks first there: Chinese OCR is often
+   wrong, and a coordinate click sent to an older name-based command fails asking for a control name.
+3. **Network-loaded pages** (playlists, search results, recommendations) show a grey skeleton first. Add
+   `--wait-settled` / `wait_settled: true` together with `--final-inspect` / `final_inspect: true`, so the picture
+   that comes back is the loaded page and you never read coordinates off a skeleton.
+4. **Media**: check and control playback with `slipwing media --action status|play|pause|toggle|next|prev --app NAME`
+   (MCP: `desktop_media`, ~15 ms warm) before touching the UI. When the user asked for a specific song, confirm
+   `active.title`; `status: "Playing"` alone only proves something is playing. In `act`, verify with
+   `{"action":"verify","media":{"status":"Playing","titleContains":"SONG"}}`.
+5. **Check the result of each click on self-drawn apps.** A song title can appear twice, a single click on a song
+   row may only select it, and small icons beside a row can open another page (for example a song/video page) and
+   pause playback. To start one song in a list, click its cover or the row itself, then confirm the title.
+6. `slipwing run` / `workflow_run` is for reusable scripted routines and browser automation, not for one-off
+   desktop clicks, where `inspect` + `act` are far faster and take pixel coordinates directly.
+Over MCP the same commands are the tools `desktop_inspect`, `desktop_act` and `desktop_media`.
+
 ## 1. The fastest route that can do it
+
+For one-off desktop window work, use the fast desktop path in 0b first.
 
 Fewer round trips matter most: a routine beats a script, a script beats single commands. Then, in order:
 
@@ -192,7 +221,7 @@ Always:
 
 - `chrome.md`: the user's Chrome, the agent's own signed-in browser, single web commands.
 - `human.md`: moving like a person, recordings, the Chrome page on screen (`visible.*`).
-- `desktop.md`: single desktop commands, windows without controls, acting by picture.
+- `desktop.md`: the fast desktop path (`inspect`, `act`, `media`), single desktop commands, windows without controls, acting by picture.
 - `routines.md`: saving and running routines, final steps, standing approvals.
 - `jobs.md`: detached jobs, waiting, fixing a step in place, reports.
 - `watches.md`: watching windows, text, notifications and files.
