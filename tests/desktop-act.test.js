@@ -551,3 +551,75 @@ test('runActPipeline supports fastType, scroll, hover, MSAA fallback on Electron
   // Ensure fastType handled submit directly without an extra ad press Return
   assert.equal(calls.filter(c => c[0] === 'ad' && c[1][0] === 'press').length, 0);
 });
+
+test('runActPipeline click by name on Electron tries the warm accessibility scan before any UIA snapshot', async () => {
+  const calls = [];
+  const ad = async args => {
+    calls.push(['ad', args]);
+    if (args[0] === 'snapshot') return { tree: { role: 'window', name: 'QQ', children: [] } };
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const posted = [];
+  const worker = {
+    listWindows: async () => ({
+      ok: true,
+      windows: [{ id: 'w-302', pid: 3020, app_name: 'QQ.exe', title: 'QQ', class_name: 'Chrome_WidgetWin_1', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1746, height: 1123 } }],
+    }),
+    msaaTree: async opts => {
+      calls.push(['msaaTree', opts]);
+      return {
+        ok: true,
+        count: 1,
+        elapsed_ms: 170,
+        truncated: false,
+        source: 'uia_chromium',
+        controls: [{ name: '联系人', role: 'button', x: 12, y: 88, width: 36, height: 36, cx: 30, cy: 106 }],
+      };
+    },
+    postClick: async opts => { posted.push(opts); return { ok: true, via: 'win32_post' }; },
+  };
+
+  const res = await runActPipeline({ ad, worker, strategyCache: new Map() }, {
+    target: { app: 'QQ' },
+    steps: [{ action: 'click', name: '联系人' }],
+  });
+  assert.equal(res.steps[0].via, 'msaa_post');
+  assert.equal(res.steps[0].matched, '联系人');
+  assert.deepEqual(res.steps[0].coords, { x: 30, y: 106 });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].x, 30);
+  assert.equal(posted[0].y, 106);
+  assert.equal(calls.filter(c => c[0] === 'ad' && c[1][0] === 'snapshot').length, 0);
+});
+
+test('runActPipeline click by name on Electron still falls back to the UIA snapshot when the accessibility scan misses', async () => {
+  const calls = [];
+  const ad = async args => {
+    calls.push(['ad', args]);
+    if (args[0] === 'snapshot') {
+      return { tree: { role: 'window', name: 'QQ', children: [{ ref: 'e5', role: 'button', name: '联系人', children: [] }] } };
+    }
+    if (args[0] === 'click') return { ok: true };
+    throw new Error('Unexpected ad call: ' + args.join(' '));
+  };
+  const worker = {
+    listWindows: async () => ({
+      ok: true,
+      windows: [{ id: 'w-303', pid: 3030, app_name: 'QQ.exe', title: 'QQ', class_name: 'Chrome_WidgetWin_1', visible: true, minimized: false, bounds: { x: 0, y: 0, width: 1746, height: 1123 } }],
+    }),
+    msaaTree: async opts => { calls.push(['msaaTree', opts]); return { ok: true, count: 0, elapsed_ms: 20, truncated: false, controls: [] }; },
+    postClick: async () => ({ ok: true }),
+  };
+  let res;
+  try {
+    res = await runActPipeline({ ad, worker, strategyCache: new Map() }, {
+      target: { app: 'QQ' },
+      steps: [{ action: 'click', name: '联系人' }],
+    });
+  } catch (err) {
+    res = { error: err };
+  }
+  assert.equal(calls.filter(c => c[0] === 'msaaTree').length, 1);
+  assert.equal(calls.filter(c => c[0] === 'ad' && c[1][0] === 'snapshot').length, 1);
+  assert.ok(calls.findIndex(c => c[0] === 'msaaTree') < calls.findIndex(c => c[0] === 'ad' && c[1][0] === 'snapshot'));
+});

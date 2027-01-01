@@ -722,9 +722,169 @@ public static MsaaTreeResult Scan(long hwndValue, int maxNodes, int maxDepth, in
   result.elapsed_ms = (int)sw.ElapsedMilliseconds;
   return result;
 }
+
+public delegate bool EnumChildProc(System.IntPtr h, System.IntPtr l);
+
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool EnumChildWindows(System.IntPtr parent, EnumChildProc cb, System.IntPtr l);
+
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern int GetClassNameW(System.IntPtr h, System.Text.StringBuilder sb, int n);
+
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint msg, System.IntPtr wp, System.IntPtr lp, uint flags, uint timeout, out System.IntPtr res);
+
+static System.Collections.Generic.Dictionary<long, long> chromiumRender = new System.Collections.Generic.Dictionary<long, long>();
+static System.Collections.Generic.Dictionary<long, int> activated = new System.Collections.Generic.Dictionary<long, int>();
+
+// Returns the Chrome_RenderWidgetHostHWND descendant (Chromium/Electron content) or 0. Cached per top-level HWND.
+public static long ChromiumRenderHwnd(long hwndValue) {
+  long cached;
+  if (chromiumRender.TryGetValue(hwndValue, out cached)) {
+    if (cached == 0 || IsWindow(new System.IntPtr(cached))) return cached;
+    chromiumRender.Remove(hwndValue);
+  }
+  System.IntPtr top = new System.IntPtr(hwndValue);
+  long found = 0;
+  System.Text.StringBuilder sb = new System.Text.StringBuilder(128);
+  GetClassNameW(top, sb, 128);
+  string topCls = sb.ToString();
+  if (topCls.StartsWith("Chrome_WidgetWin_", System.StringComparison.OrdinalIgnoreCase) || topCls.StartsWith("Chrome_RenderWidgetHostHWND", System.StringComparison.OrdinalIgnoreCase)) {
+    EnumChildWindows(top, delegate(System.IntPtr h, System.IntPtr l) {
+      System.Text.StringBuilder cs = new System.Text.StringBuilder(128);
+      GetClassNameW(h, cs, 128);
+      if (cs.ToString() == "Chrome_RenderWidgetHostHWND") { found = h.ToInt64(); return false; }
+      return true;
+    }, System.IntPtr.Zero);
+    if (found == 0 && topCls == "Chrome_RenderWidgetHostHWND") found = hwndValue;
+  }
+  chromiumRender[hwndValue] = found;
+  return found;
+}
+
+// Chromium builds its web accessibility tree lazily: it turns on when an assistive-technology client asks
+// via WM_GETOBJECT (OBJID_CLIENT for MSAA, UiaRootObjectId -25 for UIA). Done once per HWND.
+public static bool ActivateChromium(long hwndValue, long renderValue) {
+  if (activated.ContainsKey(hwndValue)) return false;
+  activated[hwndValue] = 1;
+  System.IntPtr res;
+  System.IntPtr top = new System.IntPtr(hwndValue);
+  System.IntPtr render = renderValue != 0 ? new System.IntPtr(renderValue) : top;
+  SendMessageTimeout(render, 0x003D, System.IntPtr.Zero, new System.IntPtr(-4), 0x0002, 300, out res);
+  SendMessageTimeout(render, 0x003D, System.IntPtr.Zero, new System.IntPtr(-25), 0x0002, 300, out res);
+  if (render != top) {
+    SendMessageTimeout(top, 0x003D, System.IntPtr.Zero, new System.IntPtr(-4), 0x0002, 300, out res);
+    SendMessageTimeout(top, 0x003D, System.IntPtr.Zero, new System.IntPtr(-25), 0x0002, 300, out res);
+  }
+  return true;
+}
 '@
 
 $msaa = [Slipwing.MsaaApi]
+
+$script:UiaLoaded = $false
+$script:UiaFailed = $false
+
+function Ensure-Uia {
+  if ($script:UiaLoaded) { return $true }
+  if ($script:UiaFailed) { return $false }
+  try {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -Namespace Slipwing -Name UiaScan -ReferencedAssemblies 'UIAutomationClient', 'UIAutomationTypes', 'WindowsBase' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool GetWindowRect(System.IntPtr h, out RECT rect);
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+// On-screen UIA descendants of a Chromium/Electron window, as window-relative controls.
+// FindAll with IsOffscreen=false lets the provider skip off-screen subtrees; caching only the
+// returned elements' properties avoids per-property cross-process calls.
+public class UiaControl {
+  public string name;
+  public string role;
+  public int x;
+  public int y;
+  public int width;
+  public int height;
+  public int cx;
+  public int cy;
+}
+
+public class UiaTreeResult {
+  public System.Collections.Generic.List<UiaControl> controls = new System.Collections.Generic.List<UiaControl>();
+  public int elapsed_ms;
+  public bool truncated;
+}
+
+public static UiaTreeResult Scan(long hwndValue, int maxNodes, int timeoutMs, string query) {
+  System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+  UiaTreeResult result = new UiaTreeResult();
+  System.IntPtr hwnd = new System.IntPtr(hwndValue);
+  RECT wr;
+  if (!GetWindowRect(hwnd, out wr)) return result;
+  int winW = wr.Right - wr.Left;
+  int winH = wr.Bottom - wr.Top;
+  if (maxNodes < 1) maxNodes = 300;
+  query = query ?? "";
+
+  System.Windows.Automation.AutomationElement root = System.Windows.Automation.AutomationElement.FromHandle(hwnd);
+  System.Windows.Automation.Condition cond = new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.IsOffscreenProperty, false);
+  System.Windows.Automation.CacheRequest cr = new System.Windows.Automation.CacheRequest();
+  cr.Add(System.Windows.Automation.AutomationElement.NameProperty);
+  cr.Add(System.Windows.Automation.AutomationElement.BoundingRectangleProperty);
+  cr.Add(System.Windows.Automation.AutomationElement.ControlTypeProperty);
+  cr.TreeScope = System.Windows.Automation.TreeScope.Element;
+  System.Windows.Automation.AutomationElementCollection all;
+  System.IDisposable act = cr.Activate();
+  try {
+    all = root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
+  } finally {
+    act.Dispose();
+  }
+
+  System.Collections.Generic.Dictionary<string, bool> seen = new System.Collections.Generic.Dictionary<string, bool>();
+  foreach (System.Windows.Automation.AutomationElement e in all) {
+    if (result.controls.Count >= maxNodes || sw.ElapsedMilliseconds >= timeoutMs) { result.truncated = true; break; }
+    try {
+      System.Windows.Automation.AutomationElement.AutomationElementInformation c = e.Cached;
+      string name = c.Name;
+      if (string.IsNullOrEmpty(name)) continue;
+      name = name.Trim();
+      if (name.Length == 0) continue;
+      if (query.Length > 0 && name.IndexOf(query, System.StringComparison.OrdinalIgnoreCase) < 0) continue;
+      System.Windows.Rect b = c.BoundingRectangle;
+      if (double.IsInfinity(b.Width) || double.IsInfinity(b.Height) || b.Width <= 0 || b.Height <= 0) continue;
+      int rx = (int)System.Math.Round(b.X) - wr.Left;
+      int ry = (int)System.Math.Round(b.Y) - wr.Top;
+      int w = (int)System.Math.Round(b.Width);
+      int h = (int)System.Math.Round(b.Height);
+      int cx = rx + w / 2;
+      int cy = ry + h / 2;
+      if (cx < 0 || cy < 0 || cx > winW || cy > winH) continue;
+      string role = "unknown";
+      try { role = c.ControlType.ProgrammaticName.Replace("ControlType.", "").ToLowerInvariant(); } catch (System.Exception) {}
+      string key = name + "|" + role + "|" + cx + "|" + cy;
+      if (seen.ContainsKey(key)) continue;
+      seen[key] = true;
+      UiaControl ctrl = new UiaControl();
+      ctrl.name = name; ctrl.role = role; ctrl.x = rx; ctrl.y = ry; ctrl.width = w; ctrl.height = h; ctrl.cx = cx; ctrl.cy = cy;
+      result.controls.Add(ctrl);
+    } catch (System.Exception) {}
+  }
+  result.elapsed_ms = (int)sw.ElapsedMilliseconds;
+  return result;
+}
+'@
+    $script:UiaLoaded = $true
+    return $true
+  } catch {
+    $script:UiaFailed = $true
+    return $false
+  }
+}
 
 $script:SmtcLoaded = $false
 
@@ -1326,6 +1486,41 @@ function Handle-MsaaTree($req) {
   $timeoutMs = if ($req.timeoutMs) { [int]$req.timeoutMs } else { 400 }
   $query = if ($null -ne $req.query) { [string]$req.query } else { '' }
   $scan = $msaa::Scan($hwndVal, $maxNodes, $maxDepth, $timeoutMs, $query)
+  $source = 'msaa'
+  $activatedNow = $false
+  # Chromium/Electron (QQ NT etc.): the MSAA tree nests the web content >10 levels deep, so the shallow
+  # MSAA walk only sees the root pane. Read on-screen UIA descendants instead (same names/bounds).
+  $render = 0
+  try { $render = [long]$msaa::ChromiumRenderHwnd($hwndVal) } catch { $render = 0 }
+  if ($render -ne 0 -and $scan.controls.Count -le 2) {
+    $deepBudget = [Math]::Max($timeoutMs, 1500)
+    $deepCap = [Math]::Max($maxNodes, 400)
+    $deep = $null
+    if (Ensure-Uia) {
+      try { $deep = [Slipwing.UiaScan]::Scan($hwndVal, $deepCap, $deepBudget, $query) } catch { $deep = $null }
+    }
+    # A filtered query can legitimately match 0-1 controls; only treat the tree as not built when the
+    # unfiltered on-screen tree itself has <= 1 control.
+    $treeMissing = ($null -eq $deep)
+    if (-not $treeMissing) {
+      if ([string]::IsNullOrEmpty($query)) { $treeMissing = $deep.controls.Count -le 1 }
+      elseif ($deep.controls.Count -eq 0 -and (Ensure-Uia)) {
+        try { $treeMissing = ([Slipwing.UiaScan]::Scan($hwndVal, 8, $deepBudget, '')).controls.Count -le 1 } catch { $treeMissing = $false }
+      }
+    }
+    if ($treeMissing -and $msaa::ActivateChromium($hwndVal, $render)) {
+      $activatedNow = $true
+      Start-Sleep -Milliseconds 250
+      if (Ensure-Uia) {
+        try { $deep = [Slipwing.UiaScan]::Scan($hwndVal, $deepCap, $deepBudget, $query) } catch { $deep = $null }
+      }
+    }
+    if ($null -ne $deep -and $deep.controls.Count -gt $scan.controls.Count) {
+      $deep.elapsed_ms = [int]$deep.elapsed_ms + [int]$scan.elapsed_ms
+      $scan = $deep
+      $source = 'uia_chromium'
+    }
+  }
   $items = @()
   foreach ($c in $scan.controls) {
     $items += @{
@@ -1344,6 +1539,8 @@ function Handle-MsaaTree($req) {
     count      = [int]$items.Count
     elapsed_ms = [int]$scan.elapsed_ms
     truncated  = [bool]$scan.truncated
+    source     = $source
+    activated  = $activatedNow
     controls   = @($items)
   }
 }
