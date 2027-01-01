@@ -170,3 +170,28 @@ This repository holds the `slipwing` command, its skill and the packaging. The t
 
 Apache-2.0, as the two upstream projects. The package ships both projects' license files, and every change to them
 is in the two forks' history.
+
+
+### Fast Agent-Native Desktop Mode (`inspect`, `act`, `media`, HTTP MCP)
+
+Built for 1–2 turn autonomous desktop control with zero unnecessary trial-and-error:
+
+- **Smart Window Resolution & Auto-Strategy (`lib/smart-window.js`)**: Targets windows by `windowId`, `pid`, or `app`/process name (resilient to volatile titles like QQ Music track names) and automatically classifies & caches windows as `self-drawn` (e.g. `TXGuiFoundation`), `electron` (e.g. `Chrome_WidgetWin_1`), or `uia`.
+- **One-Shot Visual Inspection (`desktop_inspect` / `slipwing inspect`)**: Silently restores minimized windows behind the foreground, skips slow UIA snapshots on self-drawn apps, and returns an inline compressed image (JPEG on Windows, PNG fallback) with an optional **coordinate grid overlay** and OCR.
+- **Single-Call Compound Pipeline (`desktop_act` / `slipwing act`)**: Chains `inspect`, `click` (UIA / OCR / `--post --frame`), `type` (UIA / `--post` / Electron save-foreground → brief headed type → immediate foreground restore), `press`, `wait` (`ms` / `titleContains` / `ocrContains` / `pixelChange`), `verify` (title / OCR / pixel region / SMTC media), and optional final inline screenshot in one call.
+- **Persistent Warm Win32 Worker & Fast SMTC Media (`desktop_media` / `slipwing media`)**: Keeps a single PowerShell/Win32/System.Drawing/SMTC NDJSON worker warm across MCP requests, cutting minimized-window restore from ~1.4 s to ~10–20 ms and exposing ~10 ms Windows SMTC media status/control (`status`, `play`, `pause`, `toggle`, `next`, `prev`).
+- **Streamable HTTP MCP (`slipwing mcp --http`)**: Serves MCP over `POST /mcp` and `GET /health` using Node's built-in `http` module (zero extra deps), keeping the warm worker and strategy cache alive across remote agent calls, with mandatory Bearer token auth (`--token` / `SLIPWING_MCP_TOKEN`) on non-loopback hosts.
+
+```bash
+# One-shot visual inspection with coordinate grid
+slipwing inspect --app QQMusic --grid --ocr
+
+# Compound action pipeline in a single call
+slipwing act --app QQMusic --steps '[{"action":"click","x":120,"y":640},{"action":"verify","media":{"status":"Playing"}}]' --final-inspect
+
+# 10ms Windows SMTC media control
+slipwing media --action toggle --app QQMusic
+
+# Streamable HTTP MCP server (Bearer token required for non-loopback)
+slipwing mcp --http --host 127.0.0.1 --port 3388 --token YOUR_SECRET
+```
