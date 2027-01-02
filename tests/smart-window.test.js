@@ -72,3 +72,17 @@ test('ensureWindowReady silently restores minimized windows via warm worker with
   assert.equal(fallbackRes.restored, true);
   assert.deepEqual(calls, ['worker:w-101', 'behind:w-101']);
 });
+
+test('detectStrategy recognizes versioned Qt6, Flutter, and Tauri/WebView2 window classes', () => {
+  const qt = detectStrategy({ id: 'w-201', pid: 7001, app_name: 'snow_shot.exe', title: 'SnowShot' }, { className: 'Qt6120QWindowIcon' });
+  assert.equal(qt.kind, 'self-drawn');
+  assert.equal(qt.reason, 'class:qt6120qwindowicon');
+
+  const fl = detectStrategy({ id: 'w-202', pid: 7002, app_name: 'FlClash.exe', title: 'FlClash' }, { className: 'FLUTTER_RUNNER_WIN32_WINDOW' });
+  assert.equal(fl.kind, 'self-drawn');
+  assert.equal(fl.reason, 'class:flutter_runner_win32_window');
+
+  const tauri = detectStrategy({ id: 'w-203', pid: 7003, app_name: 'cc-switch.exe', title: 'CC Switch' }, { className: 'Tauri Window' });
+  assert.equal(tauri.kind, 'electron');
+  assert.equal(tauri.reason, 'class:tauri window');
+});

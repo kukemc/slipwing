@@ -623,3 +623,70 @@ test('runActPipeline click by name on Electron still falls back to the UIA snaps
   assert.equal(calls.filter(c => c[0] === 'ad' && c[1][0] === 'snapshot').length, 1);
   assert.ok(calls.findIndex(c => c[0] === 'msaaTree') < calls.findIndex(c => c[0] === 'ad' && c[1][0] === 'snapshot'));
 });
+
+test('inspectWindow attaches msaa_controls and framework/elevation metadata on Electron and UIA windows', async () => {
+  const worker = {
+    listWindows: async () => ({
+      windows: [{
+        id: 'w-301', pid: 8800, app_name: 'Orca.exe', title: 'Orca',
+        class_name: 'Chrome_WidgetWin_1', visible: true, minimized: false,
+        bounds: { x: 0, y: 0, width: 1200, height: 800 },
+      }],
+    }),
+    captureWindow: async () => ({
+      ok: true, base64: Buffer.from('fakejpg').toString('base64'), mimeType: 'image/jpeg',
+      bytes: 7, width: 800, height: 533, windowWidth: 1200, windowHeight: 800, quality: 48, grid: true, gridStep: 100,
+    }),
+    msaaTree: async opts => ({
+      ok: true, count: 1, elapsed_ms: 48, truncated: false,
+      source: 'uia_chromium', framework: 'chromium', elevated: false,
+      controls: [{ name: '应用菜单', role: 'button', x: 10, y: 10, width: 40, height: 30, cx: 30, cy: 25 }],
+    }),
+  };
+  const res = await inspectWindow({ worker, ad: async () => { throw new Error('ad should not be called'); } }, { target: { app: 'Orca' } });
+  assert.equal(res.strategy.kind, 'electron');
+  assert.equal(res.msaa_controls.length, 1);
+  assert.equal(res.msaa_meta.source, 'uia_chromium');
+  assert.equal(res.msaa_meta.framework, 'chromium');
+
+  // Verify elevated UIPI warning surfaces cleanly when 0 controls returned
+  const elevWorker = {
+    ...worker,
+    msaaTree: async () => ({
+      ok: true, count: 0, elapsed_ms: 5, truncated: false,
+      source: 'uia', framework: 'win32', elevated: true, warning: 'target_window_elevated_uipi',
+      controls: [],
+    }),
+  };
+  const elevRes = await inspectWindow({ worker: elevWorker, ad: async () => { throw new Error('ad should not be called'); } }, { target: { app: 'Orca' }, mode: 'msaa' });
+  assert.equal(elevRes.msaa_meta.elevated, true);
+  assert.equal(elevRes.msaa_meta.warning, 'target_window_elevated_uipi');
+});
+
+test('runActPipeline tries warm worker accessibility tree first for named clicks on standard UIA/XAML windows', async () => {
+  const posted = [];
+  const worker = {
+    listWindows: async () => ({
+      windows: [{
+        id: 'w-401', pid: 9100, app_name: 'Notepad.exe', title: 'notes.txt - Notepad',
+        class_name: 'Notepad', visible: true, minimized: false,
+        bounds: { x: 0, y: 0, width: 1000, height: 700 },
+      }],
+    }),
+    msaaTree: async opts => ({
+      ok: true, count: 1, elapsed_ms: 42, truncated: false,
+      source: 'uia_xaml', framework: 'xaml',
+      controls: [{ name: 'File', role: 'menuitem', x: 10, y: 30, width: 40, height: 24, cx: 30, cy: 42 }],
+    }),
+    postClick: async opts => { posted.push(opts); return { ok: true }; },
+  };
+  const res = await runActPipeline(
+    { worker, ad: async () => { throw new Error('slow ad snapshot should not run when warm worker matched'); } },
+    { target: { app: 'Notepad' }, steps: [{ action: 'click', name: 'File' }] },
+  );
+  assert.equal(res.steps[0].ok, true);
+  assert.equal(res.steps[0].via, 'msaa_post');
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].x, 30);
+  assert.equal(posted[0].y, 42);
+});

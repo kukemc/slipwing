@@ -734,32 +734,166 @@ public static extern int GetClassNameW(System.IntPtr h, System.Text.StringBuilde
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint msg, System.IntPtr wp, System.IntPtr lp, uint flags, uint timeout, out System.IntPtr res);
 
-static System.Collections.Generic.Dictionary<long, long> chromiumRender = new System.Collections.Generic.Dictionary<long, long>();
-static System.Collections.Generic.Dictionary<long, int> activated = new System.Collections.Generic.Dictionary<long, int>();
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
 
-// Returns the Chrome_RenderWidgetHostHWND descendant (Chromium/Electron content) or 0. Cached per top-level HWND.
-public static long ChromiumRenderHwnd(long hwndValue) {
-  long cached;
-  if (chromiumRender.TryGetValue(hwndValue, out cached)) {
-    if (cached == 0 || IsWindow(new System.IntPtr(cached))) return cached;
-    chromiumRender.Remove(hwndValue);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern System.IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+[System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool CloseHandle(System.IntPtr h);
+
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+public static extern bool OpenProcessToken(System.IntPtr proc, uint access, out System.IntPtr token);
+
+[System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+public static extern bool GetTokenInformation(System.IntPtr token, int infoClass, out uint info, int len, out int retLen);
+
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern System.IntPtr GetCurrentProcess();
+
+public class WindowFrameworkInfo {
+  public string topClass = "";
+  public string framework = "win32";
+  public long renderHwnd = 0;
+  public bool hasChromium = false;
+  public bool hasXaml = false;
+  public bool isQt = false;
+  public bool isFlutter = false;
+  public bool isWpf = false;
+  public bool isWinForms = false;
+  public bool isSelfDrawnMsaa = false;
+}
+
+static System.Collections.Generic.Dictionary<long, WindowFrameworkInfo> frameworkCache = new System.Collections.Generic.Dictionary<long, WindowFrameworkInfo>();
+static System.Collections.Generic.Dictionary<uint, bool> elevatedPidCache = new System.Collections.Generic.Dictionary<uint, bool>();
+static System.Collections.Generic.Dictionary<long, int> activated = new System.Collections.Generic.Dictionary<long, int>();
+static int selfElevatedState = -1;
+
+static bool IsCurrentProcessElevated() {
+  if (selfElevatedState >= 0) return selfElevatedState == 1;
+  System.IntPtr tok;
+  bool elev = false;
+  if (OpenProcessToken(GetCurrentProcess(), 0x0008, out tok)) {
+    try {
+      uint val = 0; int ret = 0;
+      if (GetTokenInformation(tok, 20, out val, 4, out ret)) elev = (val != 0);
+    } finally { CloseHandle(tok); }
+  }
+  selfElevatedState = elev ? 1 : 0;
+  return elev;
+}
+
+// Detects whether the target window belongs to an elevated (Administrator) process while this worker is non-elevated (UIPI).
+public static bool IsWindowElevated(long hwndValue) {
+  if (IsCurrentProcessElevated()) return false;
+  uint pid = 0;
+  GetWindowThreadProcessId(new System.IntPtr(hwndValue), out pid);
+  if (pid == 0) return false;
+  bool cached;
+  if (elevatedPidCache.TryGetValue(pid, out cached)) return cached;
+  bool isElev = false;
+  System.IntPtr hProc = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+  if (hProc == System.IntPtr.Zero) {
+    int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+    if (err == 5) isElev = true; // ERROR_ACCESS_DENIED on protected/elevated process
+  } else {
+    try {
+      System.IntPtr tok;
+      if (OpenProcessToken(hProc, 0x0008, out tok)) {
+        try {
+          uint val = 0; int ret = 0;
+          if (GetTokenInformation(tok, 20, out val, 4, out ret)) isElev = (val != 0);
+        } finally { CloseHandle(tok); }
+      } else if (System.Runtime.InteropServices.Marshal.GetLastWin32Error() == 5) {
+        isElev = true;
+      }
+    } finally { CloseHandle(hProc); }
+  }
+  elevatedPidCache[pid] = isElev;
+  return isElev;
+}
+
+// Classifies any top-level window's UI framework by inspecting its class and child bridge HWNDs (cached per HWND).
+public static WindowFrameworkInfo InspectFramework(long hwndValue) {
+  WindowFrameworkInfo cached;
+  if (frameworkCache.TryGetValue(hwndValue, out cached)) {
+    if (IsWindow(new System.IntPtr(hwndValue)) && (cached.renderHwnd == 0 || IsWindow(new System.IntPtr(cached.renderHwnd)))) {
+      return cached;
+    }
+    frameworkCache.Remove(hwndValue);
   }
   System.IntPtr top = new System.IntPtr(hwndValue);
-  long found = 0;
+  WindowFrameworkInfo info = new WindowFrameworkInfo();
   System.Text.StringBuilder sb = new System.Text.StringBuilder(128);
   GetClassNameW(top, sb, 128);
   string topCls = sb.ToString();
-  if (topCls.StartsWith("Chrome_WidgetWin_", System.StringComparison.OrdinalIgnoreCase) || topCls.StartsWith("Chrome_RenderWidgetHostHWND", System.StringComparison.OrdinalIgnoreCase)) {
-    EnumChildWindows(top, delegate(System.IntPtr h, System.IntPtr l) {
-      System.Text.StringBuilder cs = new System.Text.StringBuilder(128);
-      GetClassNameW(h, cs, 128);
-      if (cs.ToString() == "Chrome_RenderWidgetHostHWND") { found = h.ToInt64(); return false; }
-      return true;
-    }, System.IntPtr.Zero);
-    if (found == 0 && topCls == "Chrome_RenderWidgetHostHWND") found = hwndValue;
+  string topLow = topCls.ToLowerInvariant();
+  info.topClass = topCls;
+
+  bool topIsChromium = topLow.StartsWith("chrome_widgetwin_") || topLow == "chrome_renderwidgethosthwnd" || topLow == "mozillawindowclass";
+  if (topIsChromium) info.hasChromium = true;
+  if (topLow == "chrome_renderwidgethosthwnd") info.renderHwnd = hwndValue;
+  if (topLow == "applicationframewindow" || topLow == "cascadia_hosting_window_class" || topLow == "cabinetwclass" || topLow == "notepad") {
+    info.hasXaml = true;
   }
-  chromiumRender[hwndValue] = found;
-  return found;
+  if ((topLow.StartsWith("qt5") || topLow.StartsWith("qt6")) && topLow.Contains("qwindow")) {
+    info.isQt = true;
+  }
+  if (topLow == "flutter_runner_win32_window") {
+    info.isFlutter = true;
+  }
+  if (topLow.StartsWith("hwndwrapper[")) {
+    info.isWpf = true;
+  }
+  if (topLow.StartsWith("windowsforms10.")) {
+    info.isWinForms = true;
+  }
+
+  int childCount = 0;
+  EnumChildWindows(top, delegate(System.IntPtr h, System.IntPtr l) {
+    childCount++;
+    System.Text.StringBuilder cs = new System.Text.StringBuilder(128);
+    GetClassNameW(h, cs, 128);
+    string c = cs.ToString();
+    string cl = c.ToLowerInvariant();
+    if (cl == "chrome_renderwidgethosthwnd") {
+      if (info.renderHwnd == 0) info.renderHwnd = h.ToInt64();
+      info.hasChromium = true;
+    } else if (cl == "wry_webview" || cl.StartsWith("chrome_widgetwin_")) {
+      info.hasChromium = true;
+    } else if (cl == "windows.ui.core.corewindow"
+      || cl == "microsoft.ui.content.desktopchildsitebridge"
+      || cl == "windows.ui.composition.desktopwindowcontentbridge"
+      || cl == "desktopwindowxamlsource") {
+      info.hasXaml = true;
+    } else if (cl == "flutterview") {
+      info.isFlutter = true;
+    }
+    return childCount < 48;
+  }, System.IntPtr.Zero);
+
+  if (topLow == "txguifoundation" && !info.hasChromium && !info.hasXaml) {
+    info.isSelfDrawnMsaa = true;
+  }
+
+  if (info.isSelfDrawnMsaa) info.framework = "self_drawn_msaa";
+  else if (info.hasChromium && !topIsChromium) info.framework = "webview2";
+  else if (info.hasChromium) info.framework = "chromium";
+  else if (info.isFlutter) info.framework = "flutter";
+  else if (info.isQt) info.framework = "qt";
+  else if (info.hasXaml) info.framework = "xaml";
+  else if (info.isWpf) info.framework = "wpf";
+  else if (info.isWinForms) info.framework = "winforms";
+  else info.framework = "win32";
+
+  frameworkCache[hwndValue] = info;
+  return info;
+}
+
+// Returns the Chrome_RenderWidgetHostHWND descendant (Chromium/Electron/WebView2 content) or 0.
+public static long ChromiumRenderHwnd(long hwndValue) {
+  return InspectFramework(hwndValue).renderHwnd;
 }
 
 // Chromium builds its web accessibility tree lazily: it turns on when an assistive-technology client asks
@@ -1259,24 +1393,58 @@ function Encode-BitmapBytes($bmp, [string]$format, [long]$q, $jpegCodec) {
 
 $script:JpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
 
+function Test-BitmapHasContent($bmp, [int]$winW, [int]$winH) {
+  if ($null -eq $bmp -or $winW -le 0 -or $winH -le 0) { return $false }
+  for ($iy = 1; $iy -le 4; $iy++) {
+    $sy = [Math]::Min($winH - 1, [Math]::Max(0, [int][Math]::Floor($winH * ($iy / 5.0))))
+    for ($ix = 1; $ix -le 4; $ix++) {
+      $sx = [Math]::Min($winW - 1, [Math]::Max(0, [int][Math]::Floor($winW * ($ix / 5.0))))
+      $px = $bmp.GetPixel($sx, $sy)
+      if ($px.R -ne 0 -or $px.G -ne 0 -or $px.B -ne 0) { return $true }
+    }
+  }
+  return $false
+}
+
 function Capture-WindowRawBitmap([IntPtr]$hwnd, [int]$winW, [int]$winH) {
   $bmp = New-Object System.Drawing.Bitmap($winW, $winH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
   $captured = $false
+  $hasContent = $false
   try {
-    $gSrc = [System.Drawing.Graphics]::FromImage($bmp)
-    try {
-      $hdc = $gSrc.GetHdc()
+    # Try PW_RENDERFULLCONTENT (2), then default GDI (0), then PW_CLIENTONLY|PW_RENDERFULLCONTENT (3).
+    foreach ($pwFlag in @([uint32]2, [uint32]0, [uint32]3)) {
+      $gSrc = [System.Drawing.Graphics]::FromImage($bmp)
       try {
-        # PW_RENDERFULLCONTENT = 2; retry with 0 if unsupported.
-        $captured = $api::PrintWindow($hwnd, $hdc, [uint32]2)
-        if (-not $captured) {
-          $captured = $api::PrintWindow($hwnd, $hdc, [uint32]0)
+        $hdc = $gSrc.GetHdc()
+        try {
+          $ok = $api::PrintWindow($hwnd, $hdc, $pwFlag)
+        } finally {
+          $gSrc.ReleaseHdc($hdc)
         }
       } finally {
-        $gSrc.ReleaseHdc($hdc)
+        $gSrc.Dispose()
       }
-    } finally {
-      $gSrc.Dispose()
+      if ($ok) {
+        $captured = $true
+        if (Test-BitmapHasContent $bmp $winW $winH) {
+          $hasContent = $true
+          break
+        }
+      }
+    }
+    # If PrintWindow produced a blank GPU/overlay frame and the window is currently foreground & unminimized,
+    # fall back to CopyFromScreen on its exact rect without moving the mouse or stealing focus.
+    if (-not $hasContent -and -not $api::IsIconic($hwnd) -and $api::GetForegroundWindow() -eq $hwnd) {
+      $r = New-Object Slipwing.WinWorkerApi+RECT
+      if ($api::GetWindowRect($hwnd, [ref]$r)) {
+        $gScreen = [System.Drawing.Graphics]::FromImage($bmp)
+        try {
+          $gScreen.CopyFromScreen([int]$r.Left, [int]$r.Top, 0, 0, (New-Object System.Drawing.Size($winW, $winH)))
+          $captured = $true
+        } catch {} finally {
+          $gScreen.Dispose()
+        }
+      }
     }
     if (-not $captured) {
       $bmp.Dispose()
@@ -1413,18 +1581,12 @@ function Handle-CaptureWindow($req) {
       $settleMs = [int]$sw.ElapsedMilliseconds
     }
 
-    # Quick 4x4 interior pixel sanity check for GPU-protected / blank PrintWindow frames.
-    $allBlack = $true
-    for ($iy = 1; $iy -le 4 -and $allBlack; $iy++) {
-      $sy = [Math]::Min($winH - 1, [Math]::Max(0, [int][Math]::Floor($winH * ($iy / 5.0))))
-      for ($ix = 1; $ix -le 4 -and $allBlack; $ix++) {
-        $sx = [Math]::Min($winW - 1, [Math]::Max(0, [int][Math]::Floor($winW * ($ix / 5.0))))
-        $px = $src.GetPixel($sx, $sy)
-        if ($px.R -ne 0 -or $px.G -ne 0 -or $px.B -ne 0) { $allBlack = $false }
-      }
-    }
-    if ($allBlack) {
-      return @{ ok = $false; fallback = $true; error = 'blank_frame' }
+    if (-not (Test-BitmapHasContent $src $winW $winH)) {
+      $isElev = $false
+      try { $isElev = [bool]$msaa::IsWindowElevated($hwnd.ToInt64()) } catch {}
+      $errObj = @{ ok = $false; fallback = $true; error = 'blank_frame' }
+      if ($isElev) { $errObj.elevated = $true }
+      return $errObj
     }
 
     $isJpeg = ($format -eq 'jpeg' -or $format -eq 'jpg')
@@ -1485,64 +1647,133 @@ function Handle-MsaaTree($req) {
   $maxDepth = if ($req.maxDepth) { [int]$req.maxDepth } else { 10 }
   $timeoutMs = if ($req.timeoutMs) { [int]$req.timeoutMs } else { 400 }
   $query = if ($null -ne $req.query) { [string]$req.query } else { '' }
-  $scan = $msaa::Scan($hwndVal, $maxNodes, $maxDepth, $timeoutMs, $query)
+
+  $fw = $null
+  try { $fw = $msaa::InspectFramework($hwndVal) } catch { $fw = $null }
+  $fwName = if ($null -ne $fw) { [string]$fw.framework } else { 'win32' }
+  $isElevated = $false
+  try { $isElevated = [bool]$msaa::IsWindowElevated($hwndVal) } catch { $isElevated = $false }
+
+  $scan = $null
   $source = 'msaa'
   $activatedNow = $false
-  # Chromium/Electron (QQ NT etc.): the MSAA tree nests the web content >10 levels deep, so the shallow
-  # MSAA walk only sees the root pane. Read on-screen UIA descendants instead (same names/bounds).
-  $render = 0
-  try { $render = [long]$msaa::ChromiumRenderHwnd($hwndVal) } catch { $render = 0 }
-  if ($render -ne 0 -and $scan.controls.Count -le 2) {
-    $deepBudget = [Math]::Max($timeoutMs, 1500)
-    $deepCap = [Math]::Max($maxNodes, 400)
+  $totalElapsed = 0
+
+  # Route 1: Legacy self-drawn MSAA-only frameworks (e.g. TXGuiFoundation / QQ Music).
+  # MSAA is fast (~130ms) and rich, while UIA FindAll(Descendants) hangs for >2s returning 0 nodes.
+  if ($null -ne $fw -and $fw.isSelfDrawnMsaa) {
+    $scan = $msaa::Scan($hwndVal, $maxNodes, $maxDepth, $timeoutMs, $query)
+    $totalElapsed = [int]$scan.elapsed_ms
+    $source = 'msaa'
+    $needsUiaFallback = if ([string]::IsNullOrEmpty($query)) { $scan.controls.Count -le 2 } else { $scan.controls.Count -eq 0 }
+    if ($needsUiaFallback -and (Ensure-Uia)) {
+      $deep = $null
+      try { $deep = [Slipwing.UiaScan]::Scan($hwndVal, [Math]::Min(400, [Math]::Max($maxNodes, 200)), [Math]::Max($timeoutMs, 1200), $query) } catch { $deep = $null }
+      if ($null -ne $deep) {
+        $totalElapsed += [int]$deep.elapsed_ms
+        if ($deep.controls.Count -gt $scan.controls.Count) {
+          $scan = $deep
+          $source = 'uia'
+        }
+      }
+    }
+  } else {
+    # Route 2: Modern UIA-native frameworks (Chromium/Electron, WebView2/Tauri, WinUI3/UWP/XAML, Qt5/Qt6,
+    # Flutter, WPF, WinForms, Explorer/Shell, standard Win32). Cached UIA FindAll(IsOffscreen=false) is
+    # both much richer and 3-6x faster than recursive MSAA walking.
+    $uiaCap = [Math]::Min(400, [Math]::Max($maxNodes, 200))
+    $uiaBudget = [Math]::Max($timeoutMs, 1200)
+    $uiaSource = switch ($fwName) {
+      'chromium' { 'uia_chromium' }
+      'webview2' { 'uia_webview2' }
+      'xaml'     { 'uia_xaml' }
+      'qt'       { 'uia_qt' }
+      'flutter'  { 'uia_flutter' }
+      default    { 'uia' }
+    }
     $deep = $null
     if (Ensure-Uia) {
-      try { $deep = [Slipwing.UiaScan]::Scan($hwndVal, $deepCap, $deepBudget, $query) } catch { $deep = $null }
+      try { $deep = [Slipwing.UiaScan]::Scan($hwndVal, $uiaCap, $uiaBudget, $query) } catch { $deep = $null }
     }
-    # A filtered query can legitimately match 0-1 controls; only treat the tree as not built when the
-    # unfiltered on-screen tree itself has <= 1 control.
-    $treeMissing = ($null -eq $deep)
-    if (-not $treeMissing) {
-      if ([string]::IsNullOrEmpty($query)) { $treeMissing = $deep.controls.Count -le 1 }
-      elseif ($deep.controls.Count -eq 0 -and (Ensure-Uia)) {
-        try { $treeMissing = ([Slipwing.UiaScan]::Scan($hwndVal, 8, $deepBudget, '')).controls.Count -le 1 } catch { $treeMissing = $false }
+    if ($null -ne $deep) { $totalElapsed += [int]$deep.elapsed_ms }
+
+    # Lazy Chromium/Electron/WebView2 a11y activation: if the web tree has not been built yet,
+    # unfiltered UIA typically sees only 0-6 window-chrome controls. Wake it once with WM_GETOBJECT.
+    if ($null -ne $fw -and $fw.hasChromium) {
+      $treeMissing = ($null -eq $deep)
+      if (-not $treeMissing) {
+        if ([string]::IsNullOrEmpty($query)) { $treeMissing = $deep.controls.Count -le 6 }
+        elseif ($deep.controls.Count -eq 0 -and (Ensure-Uia)) {
+          try { $treeMissing = ([Slipwing.UiaScan]::Scan($hwndVal, 10, $uiaBudget, '')).controls.Count -le 6 } catch { $treeMissing = $false }
+        }
+      }
+      if ($treeMissing -and $msaa::ActivateChromium($hwndVal, [long]$fw.renderHwnd)) {
+        $activatedNow = $true
+        Start-Sleep -Milliseconds 250
+        if (Ensure-Uia) {
+          $retried = $null
+          try { $retried = [Slipwing.UiaScan]::Scan($hwndVal, $uiaCap, $uiaBudget, $query) } catch { $retried = $null }
+          if ($null -ne $retried) {
+            $totalElapsed += [int]$retried.elapsed_ms
+            if ($null -eq $deep -or $retried.controls.Count -ge $deep.controls.Count) {
+              $deep = $retried
+            }
+          }
+        }
       }
     }
-    if ($treeMissing -and $msaa::ActivateChromium($hwndVal, $render)) {
-      $activatedNow = $true
-      Start-Sleep -Milliseconds 250
-      if (Ensure-Uia) {
-        try { $deep = [Slipwing.UiaScan]::Scan($hwndVal, $deepCap, $deepBudget, $query) } catch { $deep = $null }
-      }
-    }
-    if ($null -ne $deep -and $deep.controls.Count -gt $scan.controls.Count) {
-      $deep.elapsed_ms = [int]$deep.elapsed_ms + [int]$scan.elapsed_ms
+
+    if ($null -ne $deep) {
       $scan = $deep
-      $source = 'uia_chromium'
+      $source = $uiaSource
+    }
+
+    # MSAA fallback when UIA failed or yielded a very sparse tree.
+    $scanSparse = $false
+    if ($null -ne $scan) {
+      $scanSparse = if ([string]::IsNullOrEmpty($query)) { $scan.controls.Count -le 3 } else { $scan.controls.Count -eq 0 }
+    }
+    $needsMsaaFallback = ($null -eq $scan) -or $scanSparse
+    if ($needsMsaaFallback) {
+      $msaaScan = $msaa::Scan($hwndVal, $maxNodes, $maxDepth, $timeoutMs, $query)
+      $totalElapsed += [int]$msaaScan.elapsed_ms
+      if ($null -eq $scan -or $msaaScan.controls.Count -gt $scan.controls.Count) {
+        $scan = $msaaScan
+        $source = 'msaa'
+      }
     }
   }
+
   $items = @()
-  foreach ($c in $scan.controls) {
-    $items += @{
-      name   = [string]$c.name
-      role   = [string]$c.role
-      x      = [int]$c.x
-      y      = [int]$c.y
-      width  = [int]$c.width
-      height = [int]$c.height
-      cx     = [int]$c.cx
-      cy     = [int]$c.cy
+  if ($null -ne $scan) {
+    foreach ($c in $scan.controls) {
+      $items += @{
+        name   = [string]$c.name
+        role   = [string]$c.role
+        x      = [int]$c.x
+        y      = [int]$c.y
+        width  = [int]$c.width
+        height = [int]$c.height
+        cx     = [int]$c.cx
+        cy     = [int]$c.cy
+      }
     }
   }
-  return @{
+  $res = @{
     ok         = $true
     count      = [int]$items.Count
-    elapsed_ms = [int]$scan.elapsed_ms
-    truncated  = [bool]$scan.truncated
+    elapsed_ms = [int]$totalElapsed
+    truncated  = if ($null -ne $scan) { [bool]$scan.truncated } else { $false }
     source     = $source
+    framework  = $fwName
     activated  = $activatedNow
     controls   = @($items)
   }
+  if ($isElevated) {
+    $res.elevated = $true
+    if ($items.Count -eq 0) { $res.warning = 'target_window_elevated_uipi' }
+  }
+  return $res
 }
 
 # Signal readiness
