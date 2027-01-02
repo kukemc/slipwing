@@ -85,7 +85,7 @@ const usage = [
   'slipwing setup [AGENT...] [--list] [--remove] [--force]   (connects Slipwing to claude-code, codex and antigravity through their skill folders and to cursor, claude-desktop and windsurf through their MCP settings; without a name, every one found on this computer. A settings file is copied first; --remove takes out only what setup put in)',
   'slipwing mcp   (serves run, routines, preferences, jobs and watches as MCP tools over stdio, for any MCP client)',
   'slipwing read --url URL   (the text of a web page: a plain request and a background browser run together and the first full answer is returned)',
-  'slipwing inspect (--window ID | --pid PID | --app NAME | --title TEXT) [--mode auto|visual|uia|both] [--grid] [--grid-step N] [--ocr] [--max-width N] [--quality N] [--target-kb N] [--wait-settled] [--settle-timeout-ms N] [--format jpeg|png] [--re-minimize]',
+  'slipwing inspect (--window ID | --pid PID | --app NAME | --title TEXT) [--mode auto|visual|uia|msaa|both] [--msaa-query WORD] [--grid] [--grid-step N] [--ocr] [--max-width N] [--quality N] [--target-kb N] [--wait-settled] [--settle-timeout-ms N] [--format jpeg|png] [--re-minimize]',
   'slipwing act (--window ID | --pid PID | --app NAME | --title TEXT) (--steps JSON | --steps-file FILE.json) [--final-inspect] [--wait-settled] [--settle-timeout-ms N] [--grid] [--re-minimize]',
   'slipwing media [--action status|play|pause|toggle|next|prev] [--app NAME]   (fast Windows SMTC media query & playback control)',
   'slipwing mcp [--http [--host 127.0.0.1] [--port 3388] [--token SECRET]]   (stdio MCP by default; --http starts Streamable HTTP MCP with persistent warm worker)',

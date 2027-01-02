@@ -22,19 +22,31 @@ For a task of several steps on a site or app the user works with often, run
 description fits: `routine run NAME --args-file ARGS.json`, with no reading and no script (`routines.md`). Skip this
 for a quick look, a single read or a one-off.
 
-## 0b. Fast desktop path: look with the grid, click by coordinates
+## 0b. Fast desktop path: click by control name, fall back to the grid
 
 For a one-off desktop task (open a page in an app, click a button, play a song, type into a window), do not start
-with a `run` script, UIA control names, or OCR. Use the fast path, normally in 1-2 calls:
+with a `run` script, a legacy `desktop snapshot`, or OCR. Use the fast path, normally in 1-2 calls:
 
-1. **See the window first** with `slipwing inspect --app NAME --grid` (MCP: `desktop_inspect`). It returns a fast
-   ~160 ms compact (~36 KB) picture with a window-pixel coordinate grid, and silently restores a minimized window
-   behind the foreground. Prefer `--app` or `--pid` over `--title` when the app rewrites its title.
-2. **Act** with `slipwing act --app NAME --steps JSON --final-inspect` (MCP: `desktop_act`), the primary tool for
-   all interactive clicks, typing, navigation and verification (1-5 ms background clicks). On self-drawn apps
-   (QQ Music, DirectUI, Electron, Chinese UIs) read the exact `(x, y)` from the grid and click
-   `{"action":"click","x":X,"y":Y}`. Do not try OCR text clicks or UIA name clicks first there: Chinese OCR is often
-   wrong, and a coordinate click sent to an older name-based command fails asking for a control name.
+1. **See the window first.** When control names are enough, use `slipwing inspect --app NAME --mode msaa --msaa-query WORD`
+   (MCP: `desktop_inspect` with `mode: "msaa"` and optional `msaa_query`; omit the query to list all controls).
+   This returns named controls and window-relative centers (`msaa_controls`, `cx`/`cy`) without an image, for both
+   self-drawn apps (QQ Music, DirectUI) and Electron/Chromium apps (QQ NT). On Electron apps, explicitly select
+   this mode to get named controls; their default inspection returns only a picture.
+   For layout or unnamed canvas content, use `slipwing inspect --app NAME --grid` (MCP: `desktop_inspect`), which
+   returns a fast ~160 ms compact (~36 KB) picture with a window-pixel coordinate grid.
+   Inspection silently restores a minimized window behind the foreground. Prefer `--app` or `--pid` over `--title`
+   when the app rewrites its title.
+2. **Act** with `slipwing act --app NAME --steps JSON` (MCP: `desktop_act`), the primary tool for
+   all interactive clicks, scrolling, hovering, fast IME-safe typing, navigation and verification.
+   On self-drawn apps and Electron/Chromium apps, use `desktop_act` with `{"action":"click","name":"..."}`.
+   If you already know the control's unique name, this can be your first call. Add `"role"` or `"nth"` (zero-based)
+   to distinguish duplicate names. Do not use the older `desktop snapshot` / `desktop click` commands for these apps.
+   For unnamed canvas or image content, read exact `(x, y)` from the default grid picture and click
+   `{"action":"click","x":X,"y":Y}`. Avoid OCR text clicks first on Chinese UIs; Chinese OCR is often wrong.
+   Batch all known steps into one `desktop_act` call. Add `--final-inspect` / `final_inspect: true` when you need
+   a picture afterward to confirm the result. For typing, include `{"action":"type","x":X,"y":Y,"text":"..."}`;
+   on Electron inputs it automatically tries fast typing, preserving the previous clipboard and restoring the
+   previous foreground window. Leave `submit` off unless the user asked to send or submit.
 3. **Network-loaded pages** (playlists, search results, recommendations) show a grey skeleton first. Add
    `--wait-settled` / `wait_settled: true` together with `--final-inspect` / `final_inspect: true`, so the picture
    that comes back is the loaded page and you never read coordinates off a skeleton.

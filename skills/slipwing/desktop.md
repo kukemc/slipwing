@@ -1,19 +1,32 @@
 # Desktop apps: single commands and windows without controls
 
-## Fast desktop path: look with the grid, click by coordinates
+## Fast desktop path: click by control name, fall back to the grid
 
 For a one-off desktop task (open a page in an app, click a button, play a song, type into a window), do not start
-with a `run` script, UIA control names, or OCR. Use the fast path, normally in 1-2 calls:
+with a `run` script, a legacy `desktop snapshot`, or OCR. Use the fast path, normally in 1-2 calls:
 
-1. **See the window first** with `slipwing inspect --app NAME --grid` (MCP: `desktop_inspect`). It returns a fast
-   ~160 ms compact (~36 KB) picture with a window-pixel coordinate grid, and silently restores a minimized window
-   behind the foreground. Prefer `--app` or `--pid` over `--title` when the app rewrites its title.
-2. **Act** with `slipwing act --app NAME --steps JSON --final-inspect` (MCP: `desktop_act`), the primary tool for
-   all interactive clicks, scrolling, hovering, fast IME-safe typing, navigation and verification (1-5 ms background
-   `click`/`scroll`/`hover`). On self-drawn apps (QQ Music, DirectUI) use `{"action":"click","name":"..."}` for MSAA
-   controls (or `mode: "msaa"` in `desktop_inspect` for a zero-image control tree), and read exact `(x, y)` from the
-   grid for offscreen/canvas regions. Background scrolling uses `{"action":"scroll","x":X,"y":Y,"direction":"down","lines":3}`
-   (or raw `delta`), and hover uses `{"action":"hover","x":X,"y":Y}`. Do not try OCR text clicks first on Chinese UIs.
+1. **See the window first.** When control names are enough, use `slipwing inspect --app NAME --mode msaa --msaa-query WORD`
+   (MCP: `desktop_inspect` with `mode: "msaa"` and optional `msaa_query`; omit the query to list all controls).
+   This returns named controls and window-relative centers (`msaa_controls`, `cx`/`cy`) without an image, for both
+   self-drawn apps (QQ Music, DirectUI) and Electron/Chromium apps (QQ NT). On Electron apps, explicitly select
+   this mode to get named controls; their default inspection returns only a picture.
+   For layout or unnamed canvas content, use `slipwing inspect --app NAME --grid` (MCP: `desktop_inspect`), which
+   returns a fast ~160 ms compact (~36 KB) picture with a window-pixel coordinate grid.
+   Inspection silently restores a minimized window behind the foreground. Prefer `--app` or `--pid` over `--title`
+   when the app rewrites its title.
+2. **Act** with `slipwing act --app NAME --steps JSON` (MCP: `desktop_act`), the primary tool for
+   all interactive clicks, scrolling, hovering, fast IME-safe typing, navigation and verification.
+   On self-drawn apps and Electron/Chromium apps, use `desktop_act` with `{"action":"click","name":"..."}`.
+   If you already know the control's unique name, this can be your first call. Add `"role"` or `"nth"` (zero-based)
+   to distinguish duplicate names. Do not use the older `desktop snapshot` / `desktop click` commands for these apps.
+   For unnamed canvas or image content, read exact `(x, y)` from the default grid picture and click
+   `{"action":"click","x":X,"y":Y}`. Avoid OCR text clicks first on Chinese UIs; Chinese OCR is often wrong.
+   Background scrolling uses `{"action":"scroll","x":X,"y":Y,"direction":"down","lines":3}`
+   (or raw `delta`), and hover uses `{"action":"hover","x":X,"y":Y}`.
+   Batch all known steps into one `desktop_act` call. Add `--final-inspect` / `final_inspect: true` when you need
+   a picture afterward to confirm the result. For typing, include `{"action":"type","x":X,"y":Y,"text":"..."}`;
+   on Electron inputs it automatically tries fast typing, preserving the previous clipboard and restoring the
+   previous foreground window. Leave `submit` off unless the user asked to send or submit.
 3. **Network-loaded pages** (playlists, search results, recommendations) show a grey skeleton first. Add
    `--wait-settled` / `wait_settled: true` together with `--final-inspect` / `final_inspect: true`, so the picture
    that comes back is the loaded page and you never read coordinates off a skeleton.
@@ -71,7 +84,7 @@ slipwing desktop snapshot --window-id w-1234 -i --compact --since s8f3k2p9
   `AMBIGUOUS_TARGET`.
 - A `snapshot` that says `"complete": false` was cut short and leaves controls out: read again with
   `--timeout-ms 15000`. Scripts do this by themselves.
-- Chromium and Electron apps show little right after they open: read again with `--timeout-ms 15000`.
+- Chromium and Electron apps: prefer `desktop_inspect` with `mode: "msaa"`, because their web content can sit deeper than a legacy `desktop snapshot` reads. If a legacy snapshot still shows little right after opening, read again with `--timeout-ms 15000`.
 - A minimized window works in a `run` script: a background click, fill, drop or picture read opens it behind the other
   windows, without taking the front, and the script minimizes it again when it ends; reading its controls leaves it
   minimized. A single `slipwing desktop` command does not do this. An app closed to the tray (its window hidden, not
@@ -80,12 +93,15 @@ slipwing desktop snapshot --window-id w-1234 -i --compact --since s8f3k2p9
   confirmed, `not_delivered` was not sent. Retry directly only when `disposition.retry` is `safe`.
 - An action that should produce a file: add `--expect-file PATH` and read `data.receipt.verified`.
 
-## Windows MSAA on self-drawn apps
+## Named controls on self-drawn and Electron apps
 
 Self-drawn apps like QQ Music (`TXGuiFoundation` / `GF.dll`) often expose almost nothing over Windows UIA, while still exposing full control names and bounding boxes over Windows MSAA (`oleacc.dll` / `IAccessible`).
 
 - `desktop_inspect` automatically scans MSAA on self-drawn windows (or when UIA returns a drawn/empty tree) and attaches `msaa_controls` (`[{ name, role, cx, cy, bounds }]`) alongside the coordinate-grid image.
-- `desktop_act` `{ action: "click", name: "..." }` (with optional `role` and `nth`) resolves matching MSAA controls on self-drawn windows and clicks their center via `win32_post` (`via: "msaa_post"`), falling back to UIA when appropriate.
+- Electron/Chromium apps such as QQ NT nest web controls deeper than the MSAA walk goes. `desktop_inspect` with
+  `mode: "msaa"` automatically falls back to visible UI Automation descendants and returns them in `msaa_controls`.
+  No restart of the app is needed. Use `msaa_query` to narrow the list on windows with many controls.
+- `desktop_act` `{ action: "click", name: "..." }` (with optional `role` and `nth`) resolves matching controls on self-drawn and Electron windows and clicks their center via `win32_post` (`via: "msaa_post"`), falling back to UIA when appropriate.
 - For offscreen web or canvas areas not exposed by MSAA, use `{ action: "click", x, y }` from the `desktop_inspect` grid.
 
 ## Windows without controls (self-drawn apps, canvases, remote desktops, images)
